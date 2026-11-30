@@ -9,7 +9,7 @@ The recommended starting sequence is simple. A company administrator completes c
 Internal project message, document, and selection notifications go to the active
 project managers assigned under **People & access**. Administrators do not receive
 every project's notifications automatically; assign an administrator as a project
-manager if they should receive them. Assign at least one PM to each active project.
+manager if they should receive them. Select the admin under **Internal user**, check **Assign as a project manager**, and select **Assign or update access**. Their company role stays Admin. To stop PM notifications for that job, select them again, clear the PM checkbox, and save; their company admin access stays intact. Notification preferences still apply. Assign at least one PM to each active project.
 Private staff messages still notify the people explicitly included in that conversation.
 
 Under **People & access**, checking **Assign as a project manager** automatically includes **Manage project workflows** and **Invite and manage clients**. Those permissions cannot be turned off while the person remains an assigned PM. Other team members can still receive separate permissions. Existing assigned PMs receive the same automatic permissions.

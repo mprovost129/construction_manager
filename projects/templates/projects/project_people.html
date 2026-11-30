@@ -17,7 +17,7 @@
 
 {% if can_manage_project %}
 <section class="admin-panel">
-    <div class="section-heading"><div><p class="eyebrow">Project team access</p><h2>Assigned company users</h2><p>Assigned project managers automatically manage project workflows and clients. The separate permission boxes are for other team members. A project manager who creates or copies a job is assigned automatically.</p></div></div>
+    <div class="section-heading"><div><p class="eyebrow">Project team access</p><h2>Assigned company users</h2><p>Assigned project managers automatically manage project workflows and clients. Admins can also be assigned here as project managers without changing their company role. Check <strong>Assign as a project manager</strong> to include them in this project's PM notifications; their notification preferences still apply. The separate permission boxes are for other team members. A project manager who creates or copies a job is assigned automatically.</p></div></div>
     {% if internal_access_entries %}
     <div class="table-responsive">
         <table class="admin-table">

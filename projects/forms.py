@@ -943,7 +943,6 @@ class ProjectInternalAccessForm(forms.ModelForm):
                 is_active=True,
                 role__in=OrganizationMembership.INTERNAL_ROLES,
             )
-            .exclude(role=OrganizationMembership.Role.ADMIN)
             .select_related('user')
             .order_by('user__email')
         )
