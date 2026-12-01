@@ -1,3 +1,4 @@
+from .document_groups import DocumentGroupManageView
 from django.urls import path
 
 from . import (
@@ -122,6 +123,8 @@ urlpatterns = [
         views.ProjectDocumentListView.as_view(),
         name='document_list',
     ),
+    path('projects/<int:pk>/document-groups/new/', DocumentGroupManageView.as_view(), name='document_group_create'),
+    path('projects/<int:pk>/document-groups/<int:group_pk>/', DocumentGroupManageView.as_view(), name='document_group_edit'),
     path(
         'projects/<int:pk>/documents/new/',
         views.ProjectDocumentCreateView.as_view(),

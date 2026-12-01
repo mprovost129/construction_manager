@@ -155,9 +155,14 @@ Messages trigger email notifications to the applicable project participants. Kee
 
 ## Documents and Photos
 
+**Related files:** Use **Documents → Manage groups** to create a named group and check the existing files that belong together. Use **Edit group** on a grouped box to rename it, add files, or remove files from that group. Removing a file from a group does not delete it. Grouping does not change client visibility or approvals and sends no alerts. Choose client-appropriate group names: clients see a group name only when at least one included file is visible to them. Hidden files never appear in client group counts or searches.
+
+**Upload alerts:** On document and version uploads, choose **Notify about this upload**: automatic, clients only, assigned staff only, everyone on this project, or no alerts. Automatic notifies clients about shared files and assigned staff about internal files. Client-facing alerts require client-visible files. Each recipient gets one summary per upload batch through their enabled in-app and email channels, with a link back to Heritage. The uploader, inactive or revoked users, staff without document access, and unassigned administrators are excluded. Client uploads notify eligible assigned staff. Notification preferences and the assignment’s notification setting are respected.
+
+
 ### Upload a company document
 
-Open **Documents** and select **Upload documents**. Select up to 10 files at once (25 MB per file by default, 75 MB total). Each becomes a separate document. Leave the title blank to use filenames, or enter a batch label to put before each filename. Category, description, visibility, approval requirements, and version notes apply to every file in the batch. Files default to staff-only. If any file fails validation, no documents are added; correct the error and select the files again.
+Open **Documents** and select **Upload documents**. Select up to 10 files at once (25 MB per file by default, 75 MB total). Each becomes a separate document. Leave the title blank to use filenames, or enter a batch label to put before each filename. Category, description, visibility, approval requirements, and version notes apply to every file in the batch. Files default to staff-only. You can select an existing document group or enter a new group name to keep related files in one box. Each file retains its own version and approval history. If any file fails validation, no documents are added; correct the error and select the files again.
 
 If more than one client approval is required, set the required approval count before sending the document. The document becomes fully approved only after the required number of distinct clients approve the current version.
 

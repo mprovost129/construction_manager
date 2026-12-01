@@ -1926,3 +1926,11 @@ select {
 .client-preview-banner p{margin:.25rem 0 0;font-size:.9rem}
 .client-preview-banner form{margin:0;flex-shrink:0}
 @media(max-width:700px){.client-preview-banner{flex-direction:column;align-items:stretch}.client-preview-banner button{width:100%}}
+
+/* Related documents share one card without changing per-file permissions. */
+.document-group { border: 1px solid var(--color-border, #d8e2dc); border-radius: 14px; background: #fff; overflow: hidden; }
+.document-group__heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 1rem 1.25rem; background: #edf4ef; }
+.document-group__heading h2 { margin: 0; font-size: 1.15rem; }
+.document-group__heading p { margin: .25rem 0 0; color: var(--color-muted); font-size: .85rem; }
+.document-group .document-row { border: 0; border-top: 1px solid var(--color-border, #d8e2dc); border-radius: 0; }
+@media (max-width: 575px) { .document-group__heading { align-items: flex-start; flex-wrap: wrap; } }

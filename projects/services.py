@@ -373,28 +373,8 @@ def send_project_assignment_notification(request, access):
 
 
 def send_client_upload_notification(request, version):
-    document = version.document
-    recipients = document_internal_recipients(
-        document.project,
-        exclude_user=version.uploaded_by,
-    )
-    if not recipients:
-        return 0
-    document_path = reverse(
-        'projects:document_detail', args=(document.project_id, document.pk)
-    )
-    return deliver_project_notification(
-        request=request,
-        project=document.project,
-        event_type=NotificationPreference.Event.DOCUMENTS,
-        title=f'Client upload - {document.project.name}: {document.title}',
-        message=(
-            f'{version.uploaded_by.email} uploaded {version.original_filename} for '
-            f'{document.project.name}.'
-        ),
-        url_path=document_path,
-        recipient_list=recipients,
-    )
+    from .document_alerts import send_document_batch_notification
+    return send_document_batch_notification(request, [version], 'staff')
 
 
 def send_document_available_notification(request, version):

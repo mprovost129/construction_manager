@@ -4,12 +4,36 @@ import logging
 from django import forms
 from django.db import transaction
 
-from .models import ActivityEvent, ProjectDocument, ProjectDocumentVersion
+from .document_alerts import ALERT_CHOICES
+from .models import (
+    ActivityEvent,
+    DocumentGroup,
+    Project,
+    ProjectDocument,
+    ProjectDocumentVersion,
+)
 from .services import record_activity
 
 logger = logging.getLogger(__name__)
 MAX_DOCUMENTS_PER_UPLOAD = 10
 MAX_DOCUMENT_BATCH_BYTES = 75 * 1024 * 1024
+
+
+class DocumentAlertMixin:
+    def add_alert_field(self):
+        self.fields['notification_audience'] = forms.ChoiceField(
+            choices=ALERT_CHOICES, required=False, initial='auto', label='Notify about this upload',
+            help_text='Sends an in-app alert and email, subject to each recipient’s notification preferences. '
+                      'The uploader is excluded. Alerts never grant access to a file.',
+        )
+
+    def clean_notification_audience(self):
+        return self.cleaned_data.get('notification_audience') or 'auto'
+
+    def validate_alert_visibility(self, cleaned, client_visible):
+        if cleaned.get('notification_audience') in ('clients', 'everyone') and not client_visible:
+            self.add_error('notification_audience',
+                           'To notify clients, make the document client visible, or choose assigned staff only.')
 
 
 class MultipleDocumentInput(forms.FileInput):
@@ -55,9 +79,15 @@ def save_document_batch(*, project, user, data):
     stored_files = []
     try:
         with transaction.atomic():
+            Project.objects.select_for_update().get(pk=project.pk)
+            group = data.get('document_group')
+            if group and group.project_id != project.pk:
+                raise ValueError('Document group belongs to another project.')
+            if data.get('new_group_name'):
+                group = DocumentGroup.objects.create(project=project, name=data['new_group_name'], created_by=user)
             for upload in data['file']:
                 document = ProjectDocument(
-                    project=project,
+                    project=project, group=group,
                     created_by=user,
                     title=document_upload_title(data['title'], upload, len(data['file']) > 1),
                     description=data['description'],

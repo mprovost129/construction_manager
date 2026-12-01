@@ -8,8 +8,8 @@
 <div class="form-shell form-shell--top">
     <section class="form-card form-card--wide">
         <p class="eyebrow">Project files</p><h1>Upload documents</h1>
-        <p class="text-secondary">Select one or more files. The category, description, visibility, and approval settings below apply to every file in this upload.</p>
-        <p class="text-secondary">Files stay staff-only unless you select Client visible. Client-visible files notify active project clients; each approval request is reviewed separately.</p>
+        <p class="text-secondary">Select one or more files. Add them to a group to keep related documents in one box. The category, description, visibility, approval, and notification settings apply to every file in this upload.</p>
+        <p class="text-secondary">Files stay staff-only unless you select Client visible. Choose a notification audience below. Each approval request is reviewed separately.</p>
         <form method="post" enctype="multipart/form-data" class="stacked-form" data-document-upload>{% csrf_token %}
             {{ form.non_field_errors }}
             {% if form.errors %}<p class="text-danger" role="alert">No documents were added. Correct the errors and select your files again.</p>{% endif %}

@@ -8,7 +8,7 @@ from django.utils import timezone
 
 from .choice_images import ChoiceGalleryMixin, MultipleImageField
 from .message_content import MessageFormMixin
-from .document_uploads import MultipleDocumentField
+from .document_uploads import DocumentAlertMixin, MultipleDocumentField
 from .models import (
     ChangeOrder,
     ChangeOrderLineItem,
@@ -17,6 +17,7 @@ from .models import (
     DailyLog,
     DailyLogPhoto,
     DocumentDecision,
+    DocumentGroup,
     DocumentSignatureRequest,
     Estimate,
     EstimateLineItem,
@@ -79,7 +80,7 @@ def validate_image_file(uploaded_file):
     return uploaded_file
 
 
-class ProjectDocumentCreateForm(forms.ModelForm):
+class ProjectDocumentCreateForm(DocumentAlertMixin, forms.ModelForm):
     title = forms.CharField(
         required=False, max_length=200, label='Title or batch label (optional)',
         help_text='Leave blank to use filenames. For multiple files, a label is added before each filename.',
@@ -108,8 +109,18 @@ class ProjectDocumentCreateForm(forms.ModelForm):
         )
         widgets = {'description': forms.Textarea(attrs={'rows': 4})}
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, project=None, **kwargs):
         super().__init__(*args, **kwargs)
+        self.fields['document_group'] = forms.ModelChoiceField(
+            queryset=DocumentGroup.objects.filter(project=project) if project else DocumentGroup.objects.none(),
+            required=False, label='Add to an existing group', empty_label='No existing group',
+        )
+        self.fields['new_group_name'] = forms.CharField(
+            required=False, max_length=200, label='Or create a new group',
+            help_text='For example: Initial HERS Report. Related files appear in one box. '
+                      'The group name is visible to clients who can see a file in it.',
+        )
+        self.add_alert_field()
         maximum_mb = settings.DOCUMENT_MAX_UPLOAD_SIZE // (1024 * 1024)
         self.fields['file'].help_text = (
             f'Select up to 10 files at once; {maximum_mb} MB per file, 75 MB total. '
@@ -124,7 +135,15 @@ class ProjectDocumentCreateForm(forms.ModelForm):
         return self.cleaned_data['required_approvals'] or 1
 
 
-class ProjectDocumentVersionForm(forms.Form):
+    def clean(self):
+        cleaned = super().clean()
+        if cleaned.get('document_group') and cleaned.get('new_group_name'):
+            self.add_error('new_group_name', 'Choose an existing group or name a new group, not both.')
+        self.validate_alert_visibility(cleaned, cleaned.get('client_visible'))
+        return cleaned
+
+
+class ProjectDocumentVersionForm(DocumentAlertMixin, forms.Form):
     file = forms.FileField()
     notes = forms.CharField(
         required=False,
@@ -133,6 +152,17 @@ class ProjectDocumentVersionForm(forms.Form):
 
     def clean_file(self):
         return validate_document_file(self.cleaned_data['file'])
+
+
+    def __init__(self, *args, document=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.document = document
+        self.add_alert_field()
+
+    def clean(self):
+        cleaned = super().clean()
+        self.validate_alert_visibility(cleaned, bool(self.document and self.document.client_visible))
+        return cleaned
 
 
 class ClientProjectUploadForm(forms.Form):

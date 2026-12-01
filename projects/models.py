@@ -722,6 +722,7 @@ class ActivityEvent(models.Model):
             'Message thread status changed',
         )
         DOCUMENT_CREATED = 'document_created', 'Document created'
+        DOCUMENT_GROUP_UPDATED = 'document_group_updated', 'Document group updated'
         DOCUMENT_VERSION_ADDED = 'document_version_added', 'Document version added'
         CLIENT_UPLOAD_CREATED = 'client_upload_created', 'Client upload created'
         DOCUMENT_DECISION_RECORDED = (
@@ -1062,6 +1063,19 @@ class ConversationMessage(models.Model):
         return f'{self.author.email} on {self.thread.subject}'
 
 
+class DocumentGroup(models.Model):
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name='document_groups')
+    name = models.CharField(max_length=200)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('name', 'pk')
+
+    def __str__(self):
+        return self.name
+
+
 class ProjectDocument(models.Model):
     class Category(models.TextChoices):
         GENERAL = 'general', 'General'
@@ -1077,6 +1091,8 @@ class ProjectDocument(models.Model):
         on_delete=models.CASCADE,
         related_name='documents',
     )
+    group = models.ForeignKey(DocumentGroup, null=True, blank=True, on_delete=models.SET_NULL,
+                              related_name='documents')
     title = models.CharField(max_length=200)
     description = models.TextField(blank=True)
     category = models.CharField(
@@ -1104,6 +1120,8 @@ class ProjectDocument(models.Model):
 
     def clean(self):
         super().clean()
+        if self.group_id and self.group.project_id != self.project_id:
+            raise ValidationError({'group': 'Choose a document group from this project.'})
         if self.requires_client_approval and not self.client_visible:
             raise ValidationError(
                 {

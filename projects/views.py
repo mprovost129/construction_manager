@@ -25,6 +25,8 @@ from reportlab.pdfgen import canvas
 from billing.access import can_use_invoices
 
 from .document_uploads import save_document_batch
+from .document_alerts import send_document_batch_notification
+from .document_groups import paginate_document_groups
 
 from .access import (
     can_approve_for_project,
@@ -147,7 +149,6 @@ from .services import (
     send_change_order_voided_notification,
     send_client_upload_notification,
     send_daily_log_published_notification,
-    send_document_available_notification,
     send_document_decision_notification,
     send_document_signature_request_notification,
     send_document_signature_result_notification,
@@ -853,14 +854,18 @@ class ProjectDocumentListView(LoginRequiredMixin, TemplateView):
             if can_manage and requested_visibility in ('shared', 'internal')
             else ''
         )
-        documents = self.project.documents.prefetch_related(
-            'versions__decisions'
-        )
+        documents = self.project.documents.all()
+        group_filter = self.request.GET.get('group', '')
+        if group_filter.isdecimal() and len(group_filter) <= 10:
+            documents = documents.filter(group_id=int(group_filter))
+        else:
+            group_filter = ''
         if viewer_is_client:
             documents = documents.filter(client_visible=True)
         if document_search:
             documents = documents.filter(
-                Q(title__icontains=document_search)
+                Q(group__name__icontains=document_search)
+                | Q(title__icontains=document_search)
                 | Q(description__icontains=document_search)
                 | Q(versions__original_filename__icontains=document_search)
             ).distinct()
@@ -871,10 +876,9 @@ class ProjectDocumentListView(LoginRequiredMixin, TemplateView):
                 client_visible=document_visibility == 'shared'
             )
 
-        page_obj = Paginator(documents, self.paginate_by).get_page(
-            self.request.GET.get('page')
+        page_obj, document_boxes, documents, document_count = paginate_document_groups(
+            documents, self.request.GET.get('page'), self.paginate_by,
         )
-        documents = page_obj.object_list
         for document in documents:
             version = document.latest_version
             document.current_version = version
@@ -901,7 +905,7 @@ class ProjectDocumentListView(LoginRequiredMixin, TemplateView):
                 else:
                     document.approval_status = 'Awaiting decision'
                     document.approval_status_class = 'status-pill--on_hold'
-        query_params = {}
+        query_params = {'group': group_filter} if group_filter else {}
         if document_search:
             query_params['q'] = document_search
         if document_category:
@@ -912,13 +916,15 @@ class ProjectDocumentListView(LoginRequiredMixin, TemplateView):
             {
                 'project': self.project,
                 'documents': documents,
+                'document_boxes': document_boxes,
+                'document_count': document_count,
                 'page_obj': page_obj,
                 'document_search': document_search,
                 'document_category': document_category,
                 'document_category_choices': ProjectDocument.Category.choices,
                 'document_visibility': document_visibility,
                 'has_document_filters': bool(
-                    document_search or document_category or document_visibility
+                    document_search or document_category or document_visibility or group_filter
                 ),
                 'document_querystring': urlencode(query_params),
                 'can_manage_project': can_manage,
@@ -941,6 +947,9 @@ class ProjectDocumentCreateView(LoginRequiredMixin, FormView):
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         return super().dispatch(request, *args, **kwargs)
 
+    def get_form_kwargs(self):
+        return {**super().get_form_kwargs(), 'project': self.project}
+
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         context['project'] = self.project
@@ -956,9 +965,10 @@ class ProjectDocumentCreateView(LoginRequiredMixin, FormView):
             form.add_error(None, 'The documents could not be saved. No documents were added. '
                            'Please select the files again and retry.')
             return self.form_invalid(form)
-        for version in versions:
-            delivery_result = send_document_available_notification(self.request, version)
-            warn_if_notification_failed(self.request, delivery_result)
+        delivery_result = send_document_batch_notification(
+            self.request, versions, form.cleaned_data['notification_audience'],
+        )
+        warn_if_notification_failed(self.request, delivery_result)
         if len(versions) == 1:
             document = versions[0].document
             messages.success(self.request, f'{document.title} was uploaded.')
@@ -1103,6 +1113,9 @@ class ProjectDocumentVersionCreateView(LoginRequiredMixin, FormView):
         )
         return super().dispatch(request, *args, **kwargs)
 
+    def get_form_kwargs(self):
+        return {**super().get_form_kwargs(), 'document': self.document}
+
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         context.update({'project': self.project, 'document': self.document})
@@ -1138,9 +1151,8 @@ class ProjectDocumentVersionCreateView(LoginRequiredMixin, FormView):
                     'version_number': version.version_number,
                 },
             )
-        delivery_result = send_document_available_notification(
-            self.request,
-            version,
+        delivery_result = send_document_batch_notification(
+            self.request, [version], form.cleaned_data['notification_audience'],
         )
         warn_if_notification_failed(self.request, delivery_result)
         messages.success(self.request, f'Version {version.version_number} uploaded.')

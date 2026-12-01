@@ -14,13 +14,17 @@ from projects.forms import ProjectDocumentCreateForm
 from projects.models import (
     ActivityEvent,
     DocumentDecision,
+    DocumentGroup,
     DocumentSignatureEvent,
     DocumentSignatureRequest,
+    InAppNotification,
+    NotificationPreference,
     Organization,
     OrganizationMembership,
     Project,
     ProjectDocument,
     ProjectDocumentVersion,
+    ProjectInternalAccess,
     ProjectMembership,
 )
 from projects.storage import private_document_storage
@@ -846,7 +850,9 @@ class ProjectDocumentTests(TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertEqual(set(ProjectDocument.objects.values_list('title', flat=True)),
                          {'Review set — first.pdf', 'Review set — second.pdf'})
-        self.assertEqual(len(mail.outbox), 2)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn('first.pdf', mail.outbox[0].body)
+        self.assertIn('second.pdf', mail.outbox[0].body)
         for document in ProjectDocument.objects.all():
             self.assertTrue(document.client_visible)
             self.assertTrue(document.requires_client_approval)
@@ -949,3 +955,195 @@ class ProjectDocumentTests(TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertEqual(ProjectDocument.objects.count(), 3)
         self.assertTrue(all(len(title) <= 200 for title in ProjectDocument.objects.values_list('title', flat=True)))
+
+    def test_upload_can_create_or_join_a_related_document_group(self):
+        self.client.force_login(self.staff_user)
+        url = reverse('projects:document_create', args=(self.project.pk,))
+        response = self.client.post(url, {'category': 'plan', 'new_group_name': 'Initial HERS Report',
+                                         'file': [self.upload('specs.pdf'), self.upload('certificate.pdf')],
+                                         'client_visible': 'on', 'notification_audience': 'clients'})
+        self.assertEqual(response.status_code, 302)
+        group = DocumentGroup.objects.get()
+        self.assertEqual(group.project, self.project)
+        self.assertEqual(group.documents.count(), 2)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn(f'?group={group.pk}', mail.outbox[0].body)
+        self.assertEqual(InAppNotification.objects.filter(user=self.client_user).count(), 1)
+        response = self.client.post(url, {'category': 'plan', 'document_group': group.pk,
+                                         'file': self.upload('concrete.pdf'), 'notification_audience': 'none'})
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(group.documents.count(), 3)
+        self.assertEqual(len(mail.outbox), 1)
+        page = self.client.get(reverse('projects:document_list', args=(self.project.pk,)))
+        self.assertEqual(len(page.context['document_boxes']), 1)
+        self.assertEqual(len(page.context['document_boxes'][0]['documents']), 3)
+
+    def test_manage_group_existing_files_preserves_versions_and_decisions(self):
+        first, version = self.create_document()
+        second, _ = self.create_document(title='Related file')
+        decision = DocumentDecision.objects.create(version=version, decided_by=self.client_user,
+                                                   decision=DocumentDecision.Decision.APPROVED)
+        self.client.force_login(self.staff_user)
+        response = self.client.post(reverse('projects:document_group_create', args=(self.project.pk,)),
+                                    {'name': 'Plan package', 'documents': [first.pk, second.pk]})
+        self.assertEqual(response.status_code, 302)
+        group = DocumentGroup.objects.get()
+        edit = reverse('projects:document_group_edit', args=(self.project.pk, group.pk))
+        revision = self.client.get(edit).context['form'].initial['revision']
+        response = self.client.post(edit, {'name': 'Reviewed plans', 'documents': [first.pk], 'revision': revision})
+        self.assertEqual(response.status_code, 302)
+        first.refresh_from_db()
+        second.refresh_from_db()
+        group.refresh_from_db()
+        self.assertEqual(first.group, group)
+        self.assertIsNone(second.group)
+        self.assertEqual(group.name, 'Reviewed plans')
+        self.assertTrue(first.client_visible)
+        self.assertTrue(first.requires_client_approval)
+        self.assertEqual(first.versions.get().pk, version.pk)
+        self.assertTrue(DocumentDecision.objects.filter(pk=decision.pk).exists())
+        self.assertEqual(len(mail.outbox), 0)
+        self.assertFalse(InAppNotification.objects.exists())
+        response = self.client.post(edit, {'name': 'Stale name', 'documents': [], 'revision': revision})
+        self.assertContains(response, 'changed while you were editing')
+        self.assertEqual(group.documents.count(), 1)
+
+    def test_group_visibility_search_counts_and_pagination_are_client_safe(self):
+        group = DocumentGroup.objects.create(project=self.project, name='Shared package', created_by=self.staff_user)
+        hidden_group = DocumentGroup.objects.create(project=self.project, name='Secret pricing package', created_by=self.staff_user)
+        visible, _ = self.create_document(title='Visible drawing')
+        hidden, _ = self.create_document(title='Secret bid', client_visible=False, approval=False)
+        hidden_only, _ = self.create_document(title='Confidential costing', client_visible=False, approval=False)
+        visible.group = group
+        visible.save()
+        hidden.group = group
+        hidden.save()
+        hidden_only.group = hidden_group
+        hidden_only.save()
+        self.client.force_login(self.client_user)
+        url = reverse('projects:document_list', args=(self.project.pk,))
+        page = self.client.get(url)
+        self.assertEqual(page.context['document_count'], 1)
+        self.assertEqual(len(page.context['document_boxes']), 1)
+        self.assertContains(page, 'Shared package')
+        self.assertNotContains(page, 'Secret bid')
+        self.assertNotContains(page, hidden_group.name)
+        self.assertNotContains(page, 'Edit group')
+        self.assertEqual(self.client.get(url, {'q': 'Secret'}).context['document_count'], 0)
+        self.assertEqual(self.client.get(url, {'group': hidden_group.pk}).context['document_count'], 0)
+        self.assertEqual(self.client.get(url, {'q': 'Shared package'}).context['document_count'], 1)
+        # A group stays together even when it contains more than one page of files.
+        for number in range(22):
+            doc, _ = self.create_document(title=f'Drawing {number}')
+            doc.group = group
+            doc.save()
+        page = self.client.get(url)
+        self.assertEqual(page.context['page_obj'].paginator.num_pages, 1)
+        self.assertEqual(len(page.context['document_boxes'][0]['documents']), 23)
+
+    def test_group_forms_reject_other_project_documents_and_groups(self):
+        other_group = DocumentGroup.objects.create(project=self.other_project, name='Other project', created_by=self.staff_user)
+        other_doc, _ = self.create_document(project=self.other_project)
+        self.client.force_login(self.staff_user)
+        url = reverse('projects:document_group_create', args=(self.project.pk,))
+        response = self.client.post(url, {'name': 'Wrong documents', 'documents': [other_doc.pk]})
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(self.project.document_groups.exists())
+        upload_url = reverse('projects:document_create', args=(self.project.pk,))
+        response = self.client.post(upload_url, {'category': 'plan', 'document_group': other_group.pk,
+                                                'file': self.upload()})
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(self.project.documents.exists())
+        group = DocumentGroup.objects.create(project=self.project, name='Existing', created_by=self.staff_user)
+        response = self.client.post(upload_url, {'category': 'plan', 'document_group': group.pk,
+                                                'new_group_name': 'Conflicting', 'file': self.upload()})
+        self.assertContains(response, 'not both')
+        for user in (self.client_user, self.accountant, self.subcontractor):
+            self.client.force_login(user)
+            self.assertIn(self.client.post(url, {'name': 'Unauthorized', 'documents': []}).status_code, (403, 404))
+        self.client.logout()
+        self.assertEqual(self.client.get(url).status_code, 302)
+
+    def test_upload_alert_audiences_and_preferences(self):
+        assigned = get_user_model().objects.create_user('assigned@example.com', 'password')
+        membership = OrganizationMembership.objects.create(organization=self.organization, user=assigned,
+                                                           role=OrganizationMembership.Role.STAFF)
+        grant_internal_access(assigned, self.project, can_manage=False, can_invite_clients=False)
+        self.client.force_login(self.staff_user)
+        url = reverse('projects:document_create', args=(self.project.pk,))
+        for audience, visible, expected in (
+            ('staff', False, {assigned.pk}),
+            ('clients', True, {self.client_user.pk}),
+            ('everyone', True, {assigned.pk, self.client_user.pk}),
+            ('none', True, set()),
+            ('auto', True, {self.client_user.pk}),
+            ('auto', False, {assigned.pk}),
+        ):
+            with self.subTest(audience=audience, visible=visible):
+                mail.outbox.clear()
+                InAppNotification.objects.all().delete()
+                response = self.client.post(url, {'category': 'plan', 'client_visible': visible,
+                                                 'notification_audience': audience, 'file': self.upload()})
+                self.assertEqual(response.status_code, 302)
+                self.assertEqual(set(InAppNotification.objects.values_list('user_id', flat=True)), expected)
+                self.assertEqual(len(mail.outbox), len(expected))
+                self.assertTrue(all(len(message.to) == 1 for message in mail.outbox))
+        # Email opt-out still allows in-app delivery
+        # Inactive assignments receive neither.
+        NotificationPreference.objects.create(project=self.project, user=assigned, event_type='documents',
+                                              email_enabled=False, in_app_enabled=True)
+        mail.outbox.clear()
+        InAppNotification.objects.all().delete()
+        self.client.post(url, {'category': 'plan', 'notification_audience': 'staff', 'file': self.upload()})
+        self.assertEqual(len(mail.outbox), 0)
+        self.assertEqual(list(InAppNotification.objects.values_list('user_id', flat=True)), [assigned.pk])
+        ProjectInternalAccess.objects.filter(membership=membership).update(is_active=False)
+        InAppNotification.objects.all().delete()
+        self.client.post(url, {'category': 'plan', 'notification_audience': 'staff', 'file': self.upload()})
+        self.assertFalse(InAppNotification.objects.exists())
+
+    def test_private_files_cannot_be_announced_to_clients_even_with_forged_audience(self):
+        self.client.force_login(self.staff_user)
+        url = reverse('projects:document_create', args=(self.project.pk,))
+        for audience in ('clients', 'everyone'):
+            response = self.client.post(url, {'category': 'plan', 'notification_audience': audience,
+                                             'file': self.upload('private.pdf')})
+            self.assertContains(response, 'To notify clients')
+        self.assertFalse(ProjectDocument.objects.exists())
+        self.assertFalse(InAppNotification.objects.exists())
+        self.assertEqual(len(mail.outbox), 0)
+        # The delivery service independently filters internal files from client summaries.
+        from django.test import RequestFactory
+
+        from projects.document_alerts import send_document_batch_notification
+        public, public_version = self.create_document(title='Shared plans')
+        private, private_version = self.create_document(title='Secret bid', client_visible=False, approval=False)
+        request = RequestFactory().get('/')
+        request.user = self.staff_user
+        send_document_batch_notification(request, [public_version, private_version], 'clients')
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn(public.title, mail.outbox[0].body)
+        self.assertNotIn(private.title, mail.outbox[0].body)
+        self.assertNotIn(private.title, InAppNotification.objects.get().message)
+
+    def test_version_upload_uses_audience_controls(self):
+        document, _ = self.create_document(client_visible=False, approval=False)
+        self.client.force_login(self.staff_user)
+        url = reverse('projects:document_version_create', args=(self.project.pk, document.pk))
+        response = self.client.post(url, {'file': self.upload('version.pdf'), 'notification_audience': 'clients'})
+        self.assertContains(response, 'To notify clients')
+        self.assertEqual(document.versions.count(), 1)
+        response = self.client.post(url, {'file': self.upload('version.pdf'), 'notification_audience': 'none'})
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(document.versions.count(), 2)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_failed_group_upload_rolls_back_new_group_too(self):
+        self.client.force_login(self.staff_user)
+        with patch('projects.document_uploads.record_activity', side_effect=RuntimeError('Simulated failure')):
+            response = self.client.post(reverse('projects:document_create', args=(self.project.pk,)),
+                                        {'category': 'plan', 'new_group_name': 'Failed group',
+                                         'file': self.upload(), 'notification_audience': 'none'})
+        self.assertContains(response, 'No documents were added')
+        self.assertFalse(DocumentGroup.objects.exists())
+        self.assertFalse(ProjectDocument.objects.exists())
