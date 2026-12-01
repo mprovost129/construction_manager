@@ -1,0 +1,1 @@
+{% if selection.has_client_notes %}<a class="status-pill {% if selection.has_unread_note %}status-pill--pending{% else %}status-pill--active{% endif %}" href="{% url 'projects:selection_detail' project.pk selection.pk %}#selection-notes"><i class="bi bi-chat-left-text" aria-hidden="true"></i> {% if selection.has_unread_note %}New note{% else %}View notes{% endif %}</a>{% endif %}

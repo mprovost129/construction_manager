@@ -1,10 +1,10 @@
 from collections import OrderedDict
 
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 
 from .access import can_manage_project, can_view_reconciliation, is_project_client
 from .allowances import pool_members, recorded_price
-from .models import FinishSelection
+from .models import FinishSelection, InAppNotification, SelectionClientNote
 from .selection_templates import can_use_templates
 
 
@@ -17,6 +17,13 @@ def board_context(project, user, params):
     selections = project.finish_selections.select_related('chosen_option', 'package').prefetch_related('options__gallery_images', 'reference_photos')
     if is_project_client(user, project):
         selections = selections.exclude(status=FinishSelection.Status.DRAFT)
+    note_alerts = InAppNotification.objects.filter(user=user, read_at__isnull=True, selection_note__selection_id=OuterRef('pk'))
+    if getattr(user, '_client_preview_project_id', None):
+        note_alerts = note_alerts.none()
+    selections = selections.annotate(
+        has_client_notes=Exists(SelectionClientNote.objects.filter(selection_id=OuterRef('pk'))),
+        has_unread_note=Exists(note_alerts),
+    )
     complete_pool_ids = pool_members(list(selections))
     query = params.get('q', '').strip()[:200]
     status = params.get('status', '')

@@ -133,7 +133,7 @@ def send_notification_email(*, subject, message, recipient_list, html_message=No
 
 
 def deliver_project_notification(
-    *, request, project, event_type, title, message, url_path, recipient_list, html_message=None
+    *, request, project, event_type, title, message, url_path, recipient_list, html_message=None, selection_note=None
 ):
     """Deliver a project event through each recipient's selected channels."""
     if not Project.objects.filter(pk=project.pk).exists():
@@ -167,6 +167,7 @@ def deliver_project_notification(
                     user=user,
                     project=project,
                     event_type=event_type,
+                    selection_note=selection_note,
                     title=title[:200],
                     message=message,
                     url_path=url_path,
@@ -663,7 +664,7 @@ def format_allowance_variance(option):
     return 'Within allowance'
 
 
-def send_selection_review_notification(request, selection, *, message_to_client=""):
+def send_selection_review_notification(request, selection, *, message_to_client="", selection_note=None):
     recipients = document_client_recipients(selection.project)
     if not recipients:
         return 0
@@ -681,7 +682,7 @@ def send_selection_review_notification(request, selection, *, message_to_client=
         project=selection.project,
         event_type=NotificationPreference.Event.SELECTIONS,
         title=(
-            f'Finish selection requested - {selection.project.name}: '
+            f'{"New selection note" if selection_note else "Finish selection requested"} - {selection.project.name}: '
             f'{selection.display_number}'
         ),
         message=(
@@ -691,7 +692,8 @@ def send_selection_review_notification(request, selection, *, message_to_client=
             f'{due_copy}'
             + (f'\nMessage to client:\n{message_to_client}\n' if message_to_client else '')
         ),
-        url_path=detail_path,
+        url_path=detail_path + ('#selection-notes' if selection_note else ''),
+        selection_note=selection_note,
         recipient_list=recipients,
     )
 

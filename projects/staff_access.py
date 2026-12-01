@@ -40,4 +40,8 @@ def visible_notifications(user):
         return InAppNotification.objects.none()
     return user.in_app_notifications.filter(
         Q(staff_thread__isnull=True) | Q(staff_thread__in=staff_threads(user))).filter(
-        Q(project__isnull=True) | Q(project__deleted_at__isnull=True))
+        Q(project__isnull=True) | Q(project__deleted_at__isnull=True)).filter(
+        Q(selection_note__isnull=True) | Q(
+            selection_note__selection__project__in=projects_for_user(user),
+            selection_note__selection__archived_at__isnull=True,
+        )).exclude(selection_note__selection__status='draft')

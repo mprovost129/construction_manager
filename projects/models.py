@@ -564,6 +564,7 @@ class InAppNotification(models.Model):
         on_delete=models.CASCADE,
         related_name='in_app_notifications',
     )
+    selection_note = models.ForeignKey('SelectionClientNote', on_delete=models.SET_NULL, null=True, blank=True, related_name='notifications')
     staff_thread = models.ForeignKey('StaffThread', on_delete=models.CASCADE, null=True, blank=True, related_name='notifications')
     event_type = models.CharField(max_length=30, choices=NotificationPreference.Event.choices)
     title = models.CharField(max_length=200)
@@ -3051,3 +3052,13 @@ class MessageReceipt(models.Model):
             models.UniqueConstraint(fields=('project_message', 'recipient'), name='receipt_unique_project_recipient'),
             models.UniqueConstraint(fields=('staff_message', 'recipient'), name='receipt_unique_staff_recipient'),
         ]
+
+
+class SelectionClientNote(models.Model):
+    selection = models.ForeignKey(FinishSelection, on_delete=models.CASCADE, related_name='client_notes')
+    body = models.TextField(max_length=5000)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ('-created_at', '-pk')

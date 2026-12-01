@@ -27,6 +27,8 @@ from billing.access import can_use_invoices
 from .document_uploads import save_document_batch
 from .document_alerts import send_document_batch_notification
 from .document_groups import paginate_document_groups
+from .selection_notes import note_context, unread_note_alerts
+from .models import SelectionClientNote
 
 from .access import (
     can_approve_for_project,
@@ -430,6 +432,7 @@ class ProjectDetailView(LoginRequiredMixin, DetailView):
                 'can_use_change_orders': can_use_change_orders(
                     self.request.user, self.object
                 ),
+                'selection_note_alerts': unread_note_alerts(self.request.user, self.object),
                 'can_use_selections': can_use_selections(
                     self.request.user, self.object
                 ),
@@ -3382,6 +3385,7 @@ class FinishSelectionDetailView(LoginRequiredMixin, TemplateView):
             {
                 'project': self.project,
                 'selection': self.selection,
+                **note_context(self.request.user, self.selection),
                 'deadline_form': DeadlineForm(instance=self.selection),
                 'selection_options': self.selection.options.prefetch_related('gallery_images'),
                 'reference_photos': self.selection.reference_photos.all() if can_manage else self.selection.reference_photos.filter(client_visible=True),
@@ -3654,6 +3658,11 @@ class FinishSelectionPublishView(LoginRequiredMixin, View):
             selection.save(
                 update_fields=('status', 'opened_by', 'opened_at', 'updated_at')
             )
+            note = None
+            if form.cleaned_data['message_to_client']:
+                note = SelectionClientNote.objects.create(
+                    selection=selection, body=form.cleaned_data['message_to_client'], created_by=request.user,
+                )
             record_activity(
                 organization=project.organization,
                 project=project,
@@ -3670,7 +3679,7 @@ class FinishSelectionPublishView(LoginRequiredMixin, View):
                 },
             )
         delivery_result = send_selection_review_notification(
-            request, selection, message_to_client=form.cleaned_data['message_to_client'],
+            request, selection, message_to_client=form.cleaned_data['message_to_client'], selection_note=note,
         )
         warn_if_notification_failed(request, delivery_result)
         messages.success(request, 'The selection was published to the client.')

@@ -1934,3 +1934,6 @@ select {
 .document-group__heading p { margin: .25rem 0 0; color: var(--color-muted); font-size: .85rem; }
 .document-group .document-row { border: 0; border-top: 1px solid var(--color-border, #d8e2dc); border-radius: 0; }
 @media (max-width: 575px) { .document-group__heading { align-items: flex-start; flex-wrap: wrap; } }
+
+.selection-client-note + .selection-client-note { border-top: 1px solid var(--bs-border-color, #dce5df); margin-top: 1rem; padding-top: 1rem; }
+.selection-client-note { overflow-wrap: anywhere; }

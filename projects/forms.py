@@ -697,7 +697,7 @@ class SelectionPublishForm(forms.Form):
     message_to_client = forms.CharField(
         label='Message to client', required=False, max_length=5000,
         widget=forms.Textarea(attrs={'rows': 5}),
-        help_text='Optional. Included in this publishing notification only, not in reminders or the selection description.',
+        help_text='Optional. Saved on the selection for clients to read in the portal and included in the first notification. Not repeated in reminders.',
     )
 
 

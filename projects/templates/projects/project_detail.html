@@ -45,6 +45,8 @@
     </span>
 </div>
 
+{% if selection_note_alerts %}<section class="admin-panel" aria-label="New selection notes"><div><p class="eyebrow">New from your project team</p><h2>Unread selection notes</h2><p>Your project team left notes on these selections.</p><ul>{% for alert in selection_note_alerts %}<li><form method="post" action="{% url 'projects:notification_mark_read' alert.pk %}">{% csrf_token %}<strong>{{ alert.selection_note.selection.title }}</strong> · {{ alert.created_at|date:"M j, Y" }} <button class="btn btn-sm btn-primary" type="submit">Read note</button></form></li>{% endfor %}</ul></div></section>{% endif %}
+
 <section class="module-grid" aria-label="Project modules">
     {% if can_manage_project %}<a class="module-card module-card--ready module-card--link" href="{% url 'projects:job_site_manage' project.pk %}"><i class="bi bi-qr-code"></i><div><h2>Job-site QR</h2><p>Choose approved selections and documents to share with subcontractors.</p></div><span>Manage materials &amp; print sign <i class="bi bi-arrow-right"></i></span></a>{% endif %}
     {% if can_use_staff_messages %}<a class="module-card module-card--ready module-card--link" href="{% url 'projects:staff_message_inbox' %}?project={{ project.pk }}"><i class="bi bi-chat-left-text"></i><div><h2>Staff messages</h2><p>Private conversations with selected staff about this project.</p></div><span>Open staff messages <i class="bi bi-arrow-right"></i></span></a>{% endif %}
