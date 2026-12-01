@@ -3017,3 +3017,19 @@ class StaffMessageDelivery(models.Model):
     class Meta:
         constraints = [models.UniqueConstraint(fields=('message', 'recipient'), name='staff_unique_delivery')]
         indexes = [models.Index(fields=('email_status', 'id'), name='staff_email_queue_idx')]
+
+
+class MessageReceipt(models.Model):
+    """Recipient-specific app delivery and first visible display, never email tracking."""
+    project_message = models.ForeignKey(ConversationMessage, null=True, blank=True, on_delete=models.CASCADE, related_name='receipts')
+    staff_message = models.ForeignKey(StaffMessage, null=True, blank=True, on_delete=models.CASCADE, related_name='receipts')
+    recipient = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    delivered_at = models.DateTimeField(default=timezone.now)
+    seen_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=(models.Q(project_message__isnull=False, staff_message__isnull=True) | models.Q(project_message__isnull=True, staff_message__isnull=False)), name='receipt_exactly_one_message'),
+            models.UniqueConstraint(fields=('project_message', 'recipient'), name='receipt_unique_project_recipient'),
+            models.UniqueConstraint(fields=('staff_message', 'recipient'), name='receipt_unique_staff_recipient'),
+        ]

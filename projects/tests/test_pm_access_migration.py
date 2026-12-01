@@ -51,4 +51,5 @@ class ProjectManagerMigrationTests(TransactionTestCase):
                 self.assertEqual(row.is_active, old.is_active)
                 self.assertFalse(row.receives_notifications)
         finally:
-            MigrationExecutor(connection).migrate(after)
+            cleanup = MigrationExecutor(connection)
+            cleanup.migrate(cleanup.loader.graph.leaf_nodes())

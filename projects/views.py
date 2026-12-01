@@ -88,6 +88,7 @@ from .forms import (
 )
 from .image_previews import private_image_response
 from .message_content import mark_message_sent
+from .message_receipts import prepare_messages, record_project_delivery
 from .models import (
     ActivityEvent,
     ChangeOrder,
@@ -719,6 +720,7 @@ class ProjectMessageCreateView(LoginRequiredMixin, FormView):
             )
             message.full_clean()
             message.save()
+            record_project_delivery(message)
             record_activity(
                 organization=self.project.organization,
                 project=self.project,
@@ -762,7 +764,7 @@ class ProjectMessageThreadView(LoginRequiredMixin, View):
             {
                 'project': project,
                 'thread': thread,
-                'thread_messages': thread.messages.select_related('author'),
+                'thread_messages': prepare_messages(thread.messages.select_related('author').prefetch_related('receipts__recipient'), request),
                 'form': form or ConversationReplyForm(),
                 'can_manage_project': can_manage_project(request.user, project),
                 'viewer_is_client': is_project_client(request.user, project),
@@ -800,6 +802,7 @@ class ProjectMessageThreadView(LoginRequiredMixin, View):
             message.author = request.user
             message.full_clean()
             message.save()
+            record_project_delivery(message)
             ConversationThread.objects.filter(pk=thread.pk).update(
                 updated_at=timezone.now()
             )

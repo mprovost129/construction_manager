@@ -20,6 +20,9 @@ MACHINE_VIEWS = frozenset({
     'integrations:desktop_connector',
     'subscriptions:stripe_webhook',
 })
+# Background display acknowledgements are not forms. These exact routes retain
+# login, current conversation authorization, signed display tokens, and CSRF.
+RECEIPT_VIEWS = frozenset({'projects:message_receipts', 'projects:staff_message_receipts'})
 TURNSTILE_ACTION = 'heritage_form'
 
 
@@ -75,6 +78,8 @@ class BrowserSecurityMiddleware:
         if not settings.TURNSTILE_FORMS_ENABLED or request.method in {'GET', 'HEAD', 'OPTIONS'}:
             return None
         if request.resolver_match.view_name in MACHINE_VIEWS:
+            return None
+        if request.resolver_match.view_name in RECEIPT_VIEWS and request.user.is_authenticated:
             return None
         if not verify_form_token(request):
             return render(request, 'core/form_verification_failed.html', status=403)

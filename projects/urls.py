@@ -3,6 +3,7 @@ from django.urls import path
 from . import (
     client_preview,
     job_site,
+    message_receipts,
     project_lifecycle,
     punch,
     selection_deadline,
@@ -14,6 +15,8 @@ from . import (
 app_name = 'projects'
 
 urlpatterns = [
+    path('projects/<int:pk>/messages/<int:thread_pk>/receipts/', message_receipts.project_receipts, name='message_receipts'),
+    path('staff/messages/<int:thread_pk>/receipts/', message_receipts.staff_receipts, name='staff_message_receipts'),
     path('projects/<int:pk>/job-site/', job_site.manage, name='job_site_manage'),
     path('projects/<int:pk>/job-site/sign/', job_site.sign, name='job_site_sign'),
     path('projects/<int:pk>/job-site/qr.png', job_site.qr, name='job_site_qr'),

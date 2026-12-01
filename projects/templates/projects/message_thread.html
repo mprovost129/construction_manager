@@ -7,12 +7,12 @@
     <div class="button-row"><span class="status-pill {% if thread.status == 'open' %}status-pill--active{% endif %}">{{ thread.get_status_display }}</span>{% if can_manage_project %}{% if thread.status == 'open' %}<form method="post" action="{% url 'projects:message_status' project.pk thread.pk 'close' %}" class="inline-form">{% csrf_token %}<button class="btn btn-sm btn-outline-secondary" type="submit">Close conversation</button></form>{% else %}<form method="post" action="{% url 'projects:message_status' project.pk thread.pk 'reopen' %}" class="inline-form">{% csrf_token %}<button class="btn btn-sm btn-outline-secondary" type="submit">Reopen conversation</button></form>{% endif %}{% endif %}</div>
 </section>
 
-<section class="conversation" aria-label="Conversation messages">
+<section {% if not client_preview_active %}data-message-receipts data-receipt-url="{% url 'projects:message_receipts' project.pk thread.pk %}"{% endif %} class="conversation" aria-label="Conversation messages">
 <p class="text-secondary">Shared with the client and assigned project team. Keep internal company notes in Internal project notes.</p>
-{% for message in thread_messages %}
-<article class="message-bubble{% if message.author == user %} message-bubble--own{% endif %}">
+{% csrf_token %}{% for message in thread_messages %}
+<article {% if message.seen_token %}data-seen-token="{{ message.seen_token }}"{% endif %} class="message-bubble{% if message.author == user %} message-bubble--own{% endif %}">
     <header><strong>{% if message.author == user %}You{% else %}{{ message.author.get_full_name|default:message.author.email }}{% endif %}</strong><span>{{ message.author.email }}</span><time>{{ message.created_at|date:"M j, Y g:i A" }}</time></header>
-    <div class="message-content">{{ message|message_html }}</div>
+    <div class="message-content">{{ message|message_html }}</div>{% include "projects/_message_receipt.html" %}
 </article>
 {% endfor %}
 </section>
@@ -21,4 +21,4 @@
 {% endblock %}
 
 {% block extra_css %}<link rel="stylesheet" href="{% static 'vendor/quill/quill.snow.css' %}">{% endblock %}
-{% block extra_js %}<script src="{% static 'vendor/quill/quill.js' %}" defer></script><script src="{% static 'js/message-editor.js' %}" defer></script>{% endblock %}
+{% block extra_js %}<script src="{% static 'js/message-receipts.js' %}" defer></script><script src="{% static 'vendor/quill/quill.js' %}" defer></script><script src="{% static 'js/message-editor.js' %}" defer></script>{% endblock %}

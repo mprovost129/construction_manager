@@ -468,3 +468,10 @@ A replacement document version, changed product specification/photo, withdrawn a
 ### Sending a note with a selection
 
 Open a draft selection and choose **Publish to client**. On the publishing screen, review the recipients and optionally enter a **Message to client** before publishing. The note is included in the publishing email and in-app notification according to each client's notification preferences. It does not change the selection description and is not repeated in reminders or reopened-selection notifications. Leave it blank to publish without a note.
+
+
+### Message receipts
+
+Project conversations and private staff/company conversations show a receipt under messages you send. **Sent** means the message was saved. **Delivered** means it is available to its intended recipient in Heritage, not confirmed delivery to an email inbox or device. **Seen** means the recipient displayed the message in an active conversation window. It is not proof that they understood or approved it. Open **Message status details** for each recipient and their first-seen time; group conversations show **Seen by X of Y** until all recipients have seen it. Status refreshes automatically while the conversation is active.
+
+Logging in, reading an email, marking notifications read, or using staff client-preview mode does not create a seen receipt. Staff conversations remain visible only to their participants. Receipt tracking starts with new messages after this update; earlier messages have no historical read receipt.

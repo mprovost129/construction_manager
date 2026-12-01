@@ -20,10 +20,12 @@ from core.models import OperationalEvent
 from core.operations import record_operational_event
 
 from .access import internal_organizations_for_user
+from .message_receipts import prepare_messages
 from .message_content import MessageFormMixin, mark_message_sent, message_email
 from .models import (
     ActivityEvent,
     InAppNotification,
+    MessageReceipt,
     NotificationPreference,
     StaffMessage,
     StaffMessageDelivery,
@@ -114,6 +116,7 @@ def queue_notifications(message):
     for participant in thread.participants.select_related('user').exclude(user=message.author):
         if not staff_threads(participant.user).filter(pk=thread.pk).exists():
             continue
+        MessageReceipt.objects.get_or_create(staff_message=message, recipient=participant.user)
         StaffMessageDelivery.objects.create(message=message, recipient=participant.user,
             email_status='pending' if participant.email_enabled else 'disabled')
         InAppNotification.objects.create(user=participant.user, project=thread.project, staff_thread=thread,
@@ -268,13 +271,13 @@ def conversation(request, thread_pk):
             messages.success(request, 'Reply sent. Email alerts are queued.')
             return redirect('projects:staff_message_thread', thread_pk=thread.pk)
     read_before = timezone.now()
-    page = Paginator(thread.messages.select_related('author').order_by('-created_at', '-pk'), 50).get_page(request.GET.get('page'))
+    page = Paginator(thread.messages.select_related('author').prefetch_related('receipts__recipient').order_by('-created_at', '-pk'), 50).get_page(request.GET.get('page'))
     if request.method == 'GET' and page.number == 1:
         # Do not mark a reply that arrives while this page is being read.
         thread.notifications.filter(user=request.user, read_at__isnull=True, created_at__lte=read_before).update(read_at=read_before)
     participant = thread.participants.get(user=request.user)
     return render(request, 'projects/staff_thread.html', {'thread': thread, 'project': thread.project,
-        'form': form, 'thread_messages': reversed(list(page.object_list)), 'page_obj': page,
+        'form': form, 'thread_messages': prepare_messages(reversed(list(page.object_list)), request), 'page_obj': page,
         'participants': thread.participants.select_related('user'), 'email_enabled': participant.email_enabled})
 
 
