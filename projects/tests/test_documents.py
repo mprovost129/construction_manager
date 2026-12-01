@@ -2,6 +2,7 @@ import hashlib
 import shutil
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.core import mail
@@ -806,3 +807,145 @@ class ProjectDocumentTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'Unsupported file type')
         self.assertFalse(ProjectDocument.objects.exists())
+
+    def test_pm_uploads_three_separate_internal_documents_with_filenames(self):
+        self.client.force_login(self.staff_user)
+        url = reverse('projects:document_create', args=(self.project.pk,))
+        page = self.client.get(url)
+        self.assertContains(page, 'multiple')
+        response = self.client.post(url, {
+            'category': ProjectDocument.Category.PLAN,
+            'description': 'Coordination set', 'version_notes': 'Initial issue',
+            'file': [self.upload('floor.pdf'), self.upload('roof.pdf'), self.upload('site.pdf')],
+        })
+        self.assertRedirects(response, reverse('projects:document_list', args=(self.project.pk,)))
+        self.assertEqual(ProjectDocument.objects.count(), 3)
+        self.assertEqual(ProjectDocumentVersion.objects.count(), 3)
+        self.assertEqual(len(mail.outbox), 0)
+        self.assertEqual(ActivityEvent.objects.filter(event_type=ActivityEvent.Type.DOCUMENT_CREATED).count(), 3)
+        self.client.force_login(self.client_user)
+        for document in ProjectDocument.objects.all():
+            version = document.versions.get()
+            self.assertEqual(document.title, version.original_filename)
+            self.assertFalse(document.client_visible)
+            self.assertFalse(version.public_qr_enabled)
+            self.assertEqual(document.created_by, self.staff_user)
+            self.assertEqual(document.description, 'Coordination set')
+            self.assertEqual(version.notes, 'Initial issue')
+            with version.file.open('rb') as stored:
+                self.assertEqual(stored.read(), b'%PDF-1.4 test')
+            self.assertEqual(self.client.get(reverse('projects:document_detail', args=(self.project.pk, document.pk))).status_code, 404)
+
+    def test_batch_sharing_preserves_separate_approvals_and_notifications(self):
+        self.client.force_login(self.staff_user)
+        response = self.client.post(reverse('projects:document_create', args=(self.project.pk,)), {
+            'title': 'Review set', 'category': 'plan', 'client_visible': 'on',
+            'requires_client_approval': 'on', 'required_approvals': 2,
+            'file': [self.upload('first.pdf'), self.upload('second.pdf')],
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(set(ProjectDocument.objects.values_list('title', flat=True)),
+                         {'Review set — first.pdf', 'Review set — second.pdf'})
+        self.assertEqual(len(mail.outbox), 2)
+        for document in ProjectDocument.objects.all():
+            self.assertTrue(document.client_visible)
+            self.assertTrue(document.requires_client_approval)
+            self.assertEqual(document.required_approvals, 2)
+            self.assertEqual(document.versions.get().version_number, 1)
+            self.assertFalse(document.versions.get().decisions.exists())
+        self.assertTrue(all(message.to == ['client@example.com'] for message in mail.outbox))
+
+    def test_invalid_file_anywhere_in_batch_saves_nothing(self):
+        self.client.force_login(self.staff_user)
+        for invalid_first in (True, False):
+            files = [self.upload('bad.exe'), self.upload('valid.pdf')]
+            if not invalid_first:
+                files.reverse()
+            response = self.client.post(reverse('projects:document_create', args=(self.project.pk,)), {
+                'category': 'plan', 'client_visible': 'on', 'file': files,
+            })
+            self.assertContains(response, 'bad.exe: Unsupported file type')
+            self.assertFalse(ProjectDocument.objects.exists())
+            self.assertFalse(ProjectDocumentVersion.objects.exists())
+            self.assertEqual(len(mail.outbox), 0)
+
+    def test_batch_limits_and_missing_files(self):
+        from projects.document_uploads import MAX_DOCUMENT_BATCH_BYTES
+        for files, expected in (
+            ([], 'required'),
+            ([self.upload(f'{n}.pdf') for n in range(11)], 'up to 10'),
+            ([self.upload('empty.pdf', b'')], 'empty'),
+        ):
+            form = ProjectDocumentCreateForm({'category': 'plan'}, {'file': files})
+            self.assertFalse(form.is_valid())
+            self.assertIn(expected, str(form.errors['file']))
+        combined = [self.upload(f'large-{n}.pdf') for n in range(4)]
+        for upload in combined:
+            upload.size = 20 * 1024 * 1024
+        form = ProjectDocumentCreateForm({'category': 'plan'}, {'file': combined})
+        self.assertFalse(form.is_valid())
+        self.assertIn('75 MB', str(form.errors['file']))
+        oversized = self.upload()
+        oversized.size = MAX_DOCUMENT_BATCH_BYTES + 1
+        form = ProjectDocumentCreateForm({'category': 'plan'}, {'file': [oversized]})
+        self.assertFalse(form.is_valid())
+        self.assertIn('75 MB', str(form.errors['file']))
+        with override_settings(DOCUMENT_MAX_UPLOAD_SIZE=10):
+            form = ProjectDocumentCreateForm({'category': 'plan'},
+                                            {'file': [self.upload('small.pdf', b'a'), self.upload('large.pdf', b'a' * 11)]})
+            self.assertFalse(form.is_valid())
+            self.assertIn('large.pdf:', str(form.errors['file']))
+
+    def test_batch_cannot_bypass_project_permissions(self):
+        url = reverse('projects:document_create', args=(self.project.pk,))
+        for user in (self.client_user, self.accountant, self.subcontractor):
+            self.client.force_login(user)
+            response = self.client.post(url, {'category': 'plan', 'file': [self.upload(), self.upload()]})
+            self.assertIn(response.status_code, (403, 404))
+        self.assertFalse(ProjectDocument.objects.exists())
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_batch_failure_rolls_back_documents_and_private_files(self):
+        self.client.force_login(self.staff_user)
+        # Preserve unrelated existing files, even while removing failed batch files.
+        existing, existing_version = self.create_document(client_visible=False)
+        for failed_save in ('storage', 'database'):
+            with self.subTest(failed_save=failed_save):
+                if failed_save == 'storage':
+                    target = 'projects.storage.PrivateDocumentStorage.save'
+                    original = private_document_storage.save
+                    calls = []
+
+                    def fail_second(*args, **kwargs):
+                        calls.append(1)
+                        if len(calls) == 2:
+                            raise OSError('Simulated storage failure')
+                        return original(*args, **kwargs)
+                    mock = patch(target, side_effect=fail_second)
+                else:
+                    mock = patch('projects.document_uploads.record_activity', side_effect=RuntimeError('Simulated database failure'))
+                before = {path for path in self.private_media_directory.rglob('*') if path.is_file()}
+                with mock:
+                    response = self.client.post(reverse('projects:document_create', args=(self.project.pk,)), {
+                        'category': 'plan', 'client_visible': 'on',
+                        'file': [self.upload('one.pdf'), self.upload('two.pdf')],
+                    })
+                self.assertContains(response, 'No documents were added')
+                self.assertEqual(list(ProjectDocument.objects.all()), [existing])
+                self.assertEqual(ProjectDocumentVersion.objects.count(), 1)
+                self.assertTrue(Path(existing_version.file.path).exists())
+                after = {path for path in self.private_media_directory.rglob('*') if path.is_file()}
+                self.assertEqual(before, after)
+                self.assertEqual(len(mail.outbox), 0)
+
+    def test_batch_long_titles_and_single_file_fallback(self):
+        self.client.force_login(self.staff_user)
+        url = reverse('projects:document_create', args=(self.project.pk,))
+        response = self.client.post(url, {'category': 'plan', 'file': self.upload('named.pdf')})
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(ProjectDocument.objects.get().title, 'named.pdf')
+        response = self.client.post(url, {'title': 'x' * 200, 'category': 'plan',
+                                         'file': [self.upload('y' * 220 + '.pdf'), self.upload('z.pdf')]})
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(ProjectDocument.objects.count(), 3)
+        self.assertTrue(all(len(title) <= 200 for title in ProjectDocument.objects.values_list('title', flat=True)))

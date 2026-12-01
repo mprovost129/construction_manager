@@ -157,7 +157,7 @@ Messages trigger email notifications to the applicable project participants. Kee
 
 ### Upload a company document
 
-Open **Documents** and select **Upload document**. Enter a title and description, choose a category, and upload the file. Then decide whether the file is visible to clients and whether it requires client approval.
+Open **Documents** and select **Upload documents**. Select up to 10 files at once (25 MB per file by default, 75 MB total). Each becomes a separate document. Leave the title blank to use filenames, or enter a batch label to put before each filename. Category, description, visibility, approval requirements, and version notes apply to every file in the batch. Files default to staff-only. If any file fails validation, no documents are added; correct the error and select the files again.
 
 If more than one client approval is required, set the required approval count before sending the document. The document becomes fully approved only after the required number of distinct clients approve the current version.
 

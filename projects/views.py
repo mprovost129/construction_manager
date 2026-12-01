@@ -1,3 +1,4 @@
+import logging
 import mimetypes
 from io import BytesIO
 from pathlib import Path
@@ -22,6 +23,8 @@ from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
 from billing.access import can_use_invoices
+
+from .document_uploads import save_document_batch
 
 from .access import (
     can_approve_for_project,
@@ -944,45 +947,24 @@ class ProjectDocumentCreateView(LoginRequiredMixin, FormView):
         return context
 
     def form_valid(self, form):
-        upload = form.cleaned_data['file']
-        with transaction.atomic():
-            document = form.save(commit=False)
-            document.project = self.project
-            document.created_by = self.request.user
-            document.required_approvals = form.cleaned_data['required_approvals']
-            document.full_clean()
-            document.save()
-            version = ProjectDocumentVersion.objects.create(
-                document=document,
-                version_number=1,
-                file=upload,
-                original_filename=upload.name,
-                notes=form.cleaned_data['version_notes'],
-                uploaded_by=self.request.user,
+        try:
+            versions = save_document_batch(
+                project=self.project, user=self.request.user, data=form.cleaned_data,
             )
-            record_activity(
-                organization=self.project.organization,
-                project=self.project,
-                actor=self.request.user,
-                event_type=ActivityEvent.Type.DOCUMENT_CREATED,
-                summary=f'{self.request.user.email} added "{document.title}".',
-                metadata={
-                    'document_id': document.pk,
-                    'version_id': version.pk,
-                    'version_number': version.version_number,
-                },
-            )
-        delivery_result = send_document_available_notification(
-            self.request,
-            version,
-        )
-        warn_if_notification_failed(self.request, delivery_result)
-        messages.success(self.request, f'{document.title} was uploaded.')
-        return redirect(
-            'projects:document_detail',
-            pk=self.project.pk,
-            document_pk=document.pk,
-        )
+        except Exception:
+            logging.getLogger(__name__).exception('Project document batch upload failed.')
+            form.add_error(None, 'The documents could not be saved. No documents were added. '
+                           'Please select the files again and retry.')
+            return self.form_invalid(form)
+        for version in versions:
+            delivery_result = send_document_available_notification(self.request, version)
+            warn_if_notification_failed(self.request, delivery_result)
+        if len(versions) == 1:
+            document = versions[0].document
+            messages.success(self.request, f'{document.title} was uploaded.')
+            return redirect('projects:document_detail', pk=self.project.pk, document_pk=document.pk)
+        messages.success(self.request, f'{len(versions)} documents were uploaded.')
+        return redirect('projects:document_list', pk=self.project.pk)
 
 
 class ClientProjectUploadView(LoginRequiredMixin, FormView):

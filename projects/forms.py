@@ -8,6 +8,7 @@ from django.utils import timezone
 
 from .choice_images import ChoiceGalleryMixin, MultipleImageField
 from .message_content import MessageFormMixin
+from .document_uploads import MultipleDocumentField
 from .models import (
     ChangeOrder,
     ChangeOrderLineItem,
@@ -79,7 +80,11 @@ def validate_image_file(uploaded_file):
 
 
 class ProjectDocumentCreateForm(forms.ModelForm):
-    file = forms.FileField()
+    title = forms.CharField(
+        required=False, max_length=200, label='Title or batch label (optional)',
+        help_text='Leave blank to use filenames. For multiple files, a label is added before each filename.',
+    )
+    file = MultipleDocumentField(label='Documents', validators=[validate_document_file])
     version_notes = forms.CharField(
         required=False,
         widget=forms.Textarea(attrs={'rows': 3}),
@@ -103,8 +108,17 @@ class ProjectDocumentCreateForm(forms.ModelForm):
         )
         widgets = {'description': forms.Textarea(attrs={'rows': 4})}
 
-    def clean_file(self):
-        return validate_document_file(self.cleaned_data['file'])
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        maximum_mb = settings.DOCUMENT_MAX_UPLOAD_SIZE // (1024 * 1024)
+        self.fields['file'].help_text = (
+            f'Select up to 10 files at once; {maximum_mb} MB per file, 75 MB total. '
+            'Each file becomes a separate document.'
+        )
+        self.fields['file'].widget.attrs.update({
+            'accept': ','.join(sorted(ALLOWED_DOCUMENT_EXTENSIONS)),
+            'data-max-file-bytes': settings.DOCUMENT_MAX_UPLOAD_SIZE,
+        })
 
     def clean_required_approvals(self):
         return self.cleaned_data['required_approvals'] or 1
