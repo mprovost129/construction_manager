@@ -123,9 +123,10 @@ def exchange(request, thread, field):
 @require_POST
 def project_receipts(request, pk, thread_pk):
     from .views import messaging_project_or_404
+    from .selection_messaging import visible_conversations
 
     project = messaging_project_or_404(request.user, pk)
-    thread = get_object_or_404(ConversationThread, project=project, pk=thread_pk)
+    thread = get_object_or_404(visible_conversations(ConversationThread.objects.all()), project=project, pk=thread_pk)
     return exchange(request, thread, "project_message")
 
 

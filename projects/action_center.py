@@ -3,6 +3,7 @@ from collections import defaultdict
 from django.db.models import Count, Prefetch
 
 from .access import is_project_client
+from .selection_messaging import visible_conversations
 from .models import (
     ChangeOrder,
     ConversationThread,
@@ -102,7 +103,7 @@ def build_project_action_center(user, project):
         )
 
     open_conversations = list(
-        project.conversation_threads.filter(status='open').select_related(
+        visible_conversations(project.conversation_threads.filter(status='open')).select_related(
             'created_by'
         )
     )
@@ -264,10 +265,10 @@ def build_portfolio_action_center(user, projects):
         counts[row['project_id']]['schedule_count'] += row['total']
 
     conversation_counts = (
-        ConversationThread.objects.filter(
+        visible_conversations(ConversationThread.objects.filter(
             project_id__in=allowed_project_ids,
             status=ConversationThread.Status.OPEN,
-        )
+        ))
         .values('project_id')
         .annotate(total=Count('pk'))
     )

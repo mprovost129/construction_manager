@@ -553,6 +553,7 @@ class NotificationPreference(models.Model):
 
 
 class InAppNotification(models.Model):
+    conversation_thread = models.ForeignKey('ConversationThread', on_delete=models.CASCADE, null=True, blank=True, related_name='notifications')
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,
@@ -1000,6 +1001,7 @@ class ActivityEvent(models.Model):
 
 
 class ConversationThread(models.Model):
+    selection = models.OneToOneField('FinishSelection', on_delete=models.CASCADE, null=True, blank=True, related_name='conversation')
     class Status(models.TextChoices):
         OPEN = 'open', 'Open'
         CLOSED = 'closed', 'Closed'
@@ -1028,6 +1030,11 @@ class ConversationThread(models.Model):
 
     def __str__(self):
         return f'{self.project}: {self.subject}'
+
+    def clean(self):
+        super().clean()
+        if self.selection_id and self.selection.project_id != self.project_id:
+            raise ValidationError('The selection and conversation must belong to the same project.')
 
 
 class ConversationMessage(models.Model):

@@ -1,0 +1,24 @@
+{% load message_format %}
+{% if show_selection_messages %}
+<section id="selection-messages" class="admin-panel" aria-labelledby="selection-messages-heading">
+    <div class="section-heading"><div><p class="eyebrow">This selection</p><h2 id="selection-messages-heading">Questions &amp; answers</h2><p>Ask a question before choosing, or discuss a follow-up here. Messages are shared with the client and project team. Sending a message does not approve or change your selection.</p></div>
+    {% if selection_thread and can_manage_project %}<form method="post" class="inline-form" action="{% url 'projects:message_status' project.pk selection_thread.pk 'close' %}">{% csrf_token %}{% if selection_thread.status == 'open' %}<button class="btn btn-sm btn-outline-secondary" type="submit">Close conversation</button>{% endif %}</form>{% if selection_thread.status == 'closed' %}<form method="post" class="inline-form" action="{% url 'projects:message_status' project.pk selection_thread.pk 'reopen' %}">{% csrf_token %}<button class="btn btn-sm btn-outline-secondary" type="submit">Reopen conversation</button></form>{% endif %}{% endif %}</div>
+    <div class="conversation" aria-label="Selection messages" {% if selection_thread and not client_preview_active %}data-message-receipts data-receipt-url="{% url 'projects:message_receipts' project.pk selection_thread.pk %}"{% endif %}>
+        {% csrf_token %}
+        {% for message in selection_messages %}
+        <article {% if message.seen_token %}data-seen-token="{{ message.seen_token }}"{% endif %} class="message-bubble{% if message.author == user %} message-bubble--own{% endif %}">
+            <header><strong>{% if message.author == user %}You{% else %}{{ message.author.get_full_name|default:message.author.email }}{% endif %}</strong><time>{{ message.created_at|date:"M j, Y g:i A" }}</time></header>
+            <div class="message-content">{{ message|message_html }}</div>{% include 'projects/_message_receipt.html' %}
+        </article>
+        {% empty %}<p>No questions yet. Start the conversation about this selection.</p>{% endfor %}
+    </div>
+    {% if selection_message_page.paginator.num_pages > 1 %}<nav class="pagination-bar" aria-label="Selection message pages"><span>Page {{ selection_message_page.number }} of {{ selection_message_page.paginator.num_pages }}</span><div>{% if selection_message_page.has_previous %}<a class="btn btn-sm btn-outline-secondary" href="?message_page={{ selection_message_page.previous_page_number }}#selection-messages">Older messages</a>{% endif %}{% if selection_message_page.has_next %}<a class="btn btn-sm btn-outline-secondary" href="?message_page={{ selection_message_page.next_page_number }}#selection-messages">Newer messages</a>{% endif %}</div></nav>{% endif %}
+    {% if can_send_selection_message %}
+    <form method="post" action="{% url 'projects:selection_message_send' project.pk selection.pk %}" class="stacked-form" data-message-composer data-audience="project" data-draft-path="{% url 'projects:selection_detail' project.pk selection.pk %}">
+        {% csrf_token %}{{ selection_message_form.non_field_errors }}{{ selection_message_form.submission_id }}{{ selection_message_form.submission_id.errors }}
+        <div class="form-field"><label for="{{ selection_message_form.body.id_for_label }}">Message about this selection</label>{{ selection_message_form.body }}{{ selection_message_form.body_html }}{{ selection_message_form.body.errors }}{{ selection_message_form.body_html.errors }}</div>
+        <div class="form-actions"><button class="btn btn-primary" type="submit">Send message</button></div>
+    </form>
+    {% elif client_preview_active %}<p class="text-secondary">Client preview is read-only.</p>{% else %}<p class="text-secondary">This conversation is closed for new messages.</p>{% endif %}
+</section>
+{% endif %}

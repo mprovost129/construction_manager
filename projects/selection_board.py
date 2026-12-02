@@ -4,7 +4,7 @@ from django.db.models import Exists, OuterRef, Q
 
 from .access import can_manage_project, can_view_reconciliation, is_project_client
 from .allowances import pool_members, recorded_price
-from .models import FinishSelection, InAppNotification, SelectionClientNote
+from .models import ConversationMessage, FinishSelection, InAppNotification, MessageReceipt, SelectionClientNote
 from .selection_templates import can_use_templates
 
 
@@ -20,7 +20,14 @@ def board_context(project, user, params):
     note_alerts = InAppNotification.objects.filter(user=user, read_at__isnull=True, selection_note__selection_id=OuterRef('pk'))
     if getattr(user, '_client_preview_project_id', None):
         note_alerts = note_alerts.none()
+    unread_messages = MessageReceipt.objects.filter(
+        recipient=user, seen_at__isnull=True, project_message__thread__selection_id=OuterRef('pk'),
+    )
+    if getattr(user, '_client_preview_project_id', None):
+        unread_messages = unread_messages.none()
     selections = selections.annotate(
+        has_selection_messages=Exists(ConversationMessage.objects.filter(thread__selection_id=OuterRef('pk'))),
+        has_unread_selection_message=Exists(unread_messages),
         has_client_notes=Exists(SelectionClientNote.objects.filter(selection_id=OuterRef('pk'))),
         has_unread_note=Exists(note_alerts),
     )

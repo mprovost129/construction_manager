@@ -22,9 +22,9 @@
     }
   }, true);
   window.HeritageDrafts = {
-    key: () => {
+    key: (path = location.pathname) => {
       const params = new URLSearchParams(location.search);
-      return `${prefix}${user}:${location.pathname}:org=${params.get('organization') || ''}:project=${params.get('project') || ''}`;
+      return `${prefix}${user}:${path}:org=${params.get('organization') || ''}:project=${params.get('project') || ''}`;
     },
     read(key) { try { return JSON.parse(storage?.getItem(key) || 'null'); } catch { return null; } },
     write(key, value) { try { if (!storage) return false; storage.setItem(key, JSON.stringify({...value, savedAt: Date.now()})); return true; } catch { return false; } },

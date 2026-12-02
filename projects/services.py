@@ -134,7 +134,7 @@ def send_notification_email(*, subject, message, recipient_list, html_message=No
 
 
 def deliver_project_notification(
-    *, request, project, event_type, title, message, url_path, recipient_list, html_message=None, selection_note=None
+    *, request, project, event_type, title, message, url_path, recipient_list, html_message=None, selection_note=None, conversation_thread=None
 ):
     """Deliver a project event through each recipient's selected channels."""
     if not Project.objects.filter(pk=project.pk).exists():
@@ -169,6 +169,7 @@ def deliver_project_notification(
                     project=project,
                     event_type=event_type,
                     selection_note=selection_note,
+                    conversation_thread=conversation_thread,
                     title=title[:200],
                     message=message,
                     url_path=url_path,
@@ -263,14 +264,12 @@ def message_notification_recipients(project, author):
 
 
 def send_message_notifications(request, message, *, new_thread=False):
+    from .selection_messaging import conversation_url
     thread = message.thread
     recipients = message_notification_recipients(thread.project, message.author)
     if not recipients:
         return 0
-    thread_path = reverse(
-        'projects:message_thread',
-        args=(thread.project_id, thread.pk),
-    )
+    thread_path = conversation_url(thread)
     from .message_content import rendered_message
     action = 'New conversation' if new_thread else 'New reply'
     return deliver_project_notification(
@@ -285,6 +284,7 @@ def send_message_notifications(request, message, *, new_thread=False):
         ),
         url_path=thread_path,
         recipient_list=recipients,
+        conversation_thread=thread,
     )
 
 

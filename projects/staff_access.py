@@ -36,9 +36,26 @@ def staff_threads(user):
 
 
 def visible_notifications(user):
+    from .selection_messaging import visible_conversations
+    from .models import ConversationThread
     if not user.is_authenticated or not user.is_active or getattr(user, '_client_preview_project_id', None):
         return InAppNotification.objects.none()
+    # These alerts were sent only to primary clients or assigned PMs. Recheck
+    # their current project role as well as selection visibility on every read.
+    messaging_projects = projects_for_user(user)
+    if not user.is_superuser:
+        messaging_projects = messaging_projects.filter(
+            Q(project_memberships__user=user, project_memberships__is_active=True,
+              project_memberships__role='client', project_memberships__client_access_type='primary')
+            | Q(organization__memberships__user=user, organization__memberships__is_active=True,
+                organization__memberships__role__in=tuple(r for r in OrganizationMembership.INTERNAL_ROLES if r != 'accountant'))
+            | Q(internal_access__membership__user=user, internal_access__membership__is_active=True,
+                internal_access__is_active=True, internal_access__is_project_manager=True)
+        )
     return user.in_app_notifications.filter(
+        Q(conversation_thread__isnull=True) | Q(conversation_thread__in=visible_conversations(
+            ConversationThread.objects.filter(project__in=messaging_projects)
+        ))).filter(
         Q(staff_thread__isnull=True) | Q(staff_thread__in=staff_threads(user))).filter(
         Q(project__isnull=True) | Q(project__deleted_at__isnull=True)).filter(
         Q(selection_note__isnull=True) | Q(

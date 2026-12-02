@@ -16,6 +16,7 @@ from . import (
 app_name = 'projects'
 
 urlpatterns = [
+    path('projects/<int:pk>/selections/<int:selection_pk>/messages/', views.SelectionMessageSendView.as_view(), name='selection_message_send'),
     path('projects/<int:pk>/messages/<int:thread_pk>/receipts/', message_receipts.project_receipts, name='message_receipts'),
     path('staff/messages/<int:thread_pk>/receipts/', message_receipts.staff_receipts, name='staff_message_receipts'),
     path('projects/<int:pk>/job-site/', job_site.manage, name='job_site_manage'),

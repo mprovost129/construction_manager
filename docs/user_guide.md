@@ -484,3 +484,11 @@ Logging in, reading an email, marking notifications read, or using staff client-
 ### Selection notes in the client portal
 
 An optional **Message to client** on **Publish to client** is saved separately from the selection description. Clients can read it under **Notes from your project team** on the selection. Unread notes appear on the project home page and as **New note** badges in the selections list/cards; reading from the notice or choosing **Mark note read** clears only that recipient’s alert. Notes remain available afterward. Email and in-app preferences still apply, and reminders do not repeat the publishing note. Earlier notes can be recovered from saved notification history; notes that were never saved there cannot be reconstructed.
+
+### Questions and answers on a selection
+
+Open a published selection and use **Questions & answers**, or choose **Ask a question** / **Messages** beside the selection in the list. Clients and the project team can exchange formatted messages before or after a choice is made. Questions do not approve a selection or change its price or allowance.
+
+Client questions notify the assigned project managers; staff replies notify the project's primary clients. Email and in-app preferences still apply. Notification links open the discussion on that selection, and the selections list shows **New message** for unseen messages. Sent, Delivered, and Seen use the same rules as project conversations. Messages remain in the project's Messages list as well.
+
+Staff can close or reopen the conversation. Drafts and removed selections are not exposed through conversation links, notifications, or read receipts. Client preview is read-only, and copied selections, project setups, and saved templates do not carry these conversations into another job.

@@ -36,7 +36,7 @@
     };
     form.prepend(audience); updateAudience();
     const actions = form.querySelector('.form-actions'); actions.before(status);
-    const drafts = window.HeritageDrafts; const key = drafts?.key();
+    const drafts = window.HeritageDrafts; const key = drafts?.key(form.dataset.draftPath);
     let dirty = false, sending = false;
     const sync = () => { body.value = quill.getText().trimEnd(); html.value = quill.getSemanticHTML(); };
     const save = () => {

@@ -28,6 +28,7 @@ from .document_uploads import save_document_batch
 from .document_alerts import send_document_batch_notification
 from .document_groups import paginate_document_groups
 from .selection_notes import note_context, unread_note_alerts
+from .selection_messaging import conversation_context, conversation_url, save_selection_message, visible_conversations
 from .models import SelectionClientNote
 
 from .access import (
@@ -628,7 +629,7 @@ class ProjectMessageListView(LoginRequiredMixin, TemplateView):
             if requested_status in ConversationThread.Status.values
             else ''
         )
-        threads = self.project.conversation_threads.select_related('created_by')
+        threads = visible_conversations(self.project.conversation_threads.select_related('created_by', 'selection'))
         if message_search:
             threads = threads.filter(
                 Q(subject__icontains=message_search)
@@ -758,7 +759,7 @@ class ProjectMessageThreadView(LoginRequiredMixin, View):
     def get_objects(self, request, pk, thread_pk):
         project = messaging_project_or_404(request.user, pk)
         thread = get_object_or_404(
-            ConversationThread.objects.select_related('created_by'),
+            visible_conversations(ConversationThread.objects.select_related('created_by', 'selection')),
             pk=thread_pk,
             project=project,
         )
@@ -780,10 +781,14 @@ class ProjectMessageThreadView(LoginRequiredMixin, View):
 
     def get(self, request, pk, thread_pk):
         project, thread = self.get_objects(request, pk, thread_pk)
+        if thread.selection_id:
+            return redirect(conversation_url(thread))
         return self.render_thread(request, project, thread)
 
     def post(self, request, pk, thread_pk):
         project, thread = self.get_objects(request, pk, thread_pk)
+        if thread.selection_id:
+            raise PermissionDenied('Reply from the selection page for this conversation.')
         if thread.status == ConversationThread.Status.CLOSED:
             messages.error(request, 'This conversation is closed. It must be reopened before replying.')
             return redirect(
@@ -3386,6 +3391,7 @@ class FinishSelectionDetailView(LoginRequiredMixin, TemplateView):
                 'project': self.project,
                 'selection': self.selection,
                 **note_context(self.request.user, self.selection),
+                **conversation_context(self.request, self.selection, kwargs.get('selection_message_form')),
                 'deadline_form': DeadlineForm(instance=self.selection),
                 'selection_options': self.selection.options.prefetch_related('gallery_images'),
                 'reference_photos': self.selection.reference_photos.all() if can_manage else self.selection.reference_photos.filter(client_visible=True),
@@ -3421,6 +3427,21 @@ class FinishSelectionDetailView(LoginRequiredMixin, TemplateView):
             }
         )
         return context
+
+
+class SelectionMessageSendView(FinishSelectionDetailView):
+    http_method_names = ('post',)
+
+    def post(self, request, *args, **kwargs):
+        form = ConversationReplyForm(request.POST, auto_id='selection_message_%s')
+        if not form.is_valid():
+            return self.render_to_response(self.get_context_data(selection_message_form=form), status=400)
+        message, created = save_selection_message(request, self.selection, form)
+        if created:
+            warn_if_notification_failed(request, send_message_notifications(request, message))
+        mark_message_sent(request, form.cleaned_data['submission_id'])
+        messages.success(request, 'Message sent.' if created else 'Your message was already sent.')
+        return redirect(conversation_url(message.thread))
 
 
 class SelectionOptionCreateView(LoginRequiredMixin, FormView):
