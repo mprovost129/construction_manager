@@ -18,6 +18,7 @@ from .models import (
     DocumentSignatureEvent,
     InAppNotification,
     NotificationPreference,
+    Organization,
     OrganizationInvitation,
     OrganizationMembership,
     Project,
@@ -908,6 +909,8 @@ def accept_project_invitation(invitation, user):
 
 @transaction.atomic
 def accept_organization_invitation(invitation, user):
+    # Use the same lock order as team invite/create/resend/revoke.
+    Organization.objects.select_for_update().get(pk=invitation.organization_id)
     invitation = OrganizationInvitation.objects.select_for_update().select_related(
         'organization'
     ).get(pk=invitation.pk)

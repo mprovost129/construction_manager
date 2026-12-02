@@ -11,7 +11,7 @@ from django.contrib.auth.mixins import LoginRequiredMixin
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.paginator import Paginator
 from django.db import transaction
-from django.db.models import Count, Max, OuterRef, Q, Subquery, Value
+from django.db.models import Count, Exists, Max, OuterRef, Q, Subquery, Value
 from django.db.models.functions import Coalesce
 from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -5309,7 +5309,16 @@ class CompanyTeamView(LoginRequiredMixin, TemplateView):
                 'team_memberships': self.organization.memberships.filter(
                     role__in=OrganizationMembership.INTERNAL_ROLES
                 ).select_related('user'),
-                'team_invitations': self.organization.team_invitations.select_related(
+                'team_invitations': self.organization.team_invitations.annotate(
+                    has_newer_invitation=Exists(OrganizationInvitation.objects.filter(
+                        organization=self.organization, email__iexact=OuterRef('email'),
+                        pk__gt=OuterRef('pk'),
+                    )),
+                    has_active_member=Exists(self.organization.memberships.filter(
+                        user__email__iexact=OuterRef('email'), is_active=True,
+                        role__in=OrganizationMembership.INTERNAL_ROLES,
+                    )),
+                ).select_related(
                     'invited_by', 'accepted_by'
                 )[:50],
                 'team_role_choices': TeamMembershipForm.base_fields[
@@ -5359,9 +5368,20 @@ class TeamInviteView(LoginRequiredMixin, FormView):
 
     def form_valid(self, form):
         with transaction.atomic():
-            if form.expired_invitation:
-                form.expired_invitation.revoked_at = timezone.now()
-                form.expired_invitation.save(update_fields=('revoked_at',))
+            # Serialize creation and resend, then recheck validation under the lock.
+            Organization.objects.select_for_update().get(pk=self.organization.pk)
+            try:
+                form.clean_email()
+            except ValidationError as error:
+                form.add_error('email', error)
+                return self.form_invalid(form)
+            pending = self.organization.team_invitations.filter(
+                email__iexact=form.cleaned_data['email'],
+                accepted_at__isnull=True, revoked_at__isnull=True,
+            ).first()
+            if pending:
+                pending.revoked_at = timezone.now()
+                pending.save(update_fields=('revoked_at',))
             invitation = form.save(commit=False)
             invitation.organization = self.organization
             invitation.invited_by = self.request.user
@@ -5504,17 +5524,33 @@ class TeamInvitationResendView(LoginRequiredMixin, View):
 
     def post(self, request, slug, invitation_pk):
         organization = managed_organization_or_404(request.user, slug)
-        old_invitation = get_object_or_404(
-            OrganizationInvitation,
-            pk=invitation_pk,
-            organization=organization,
-        )
-        if old_invitation.accepted_at:
-            messages.error(request, 'Accepted invitations cannot be resent.')
-            return redirect('projects:company_team', slug=organization.slug)
         with transaction.atomic():
-            old_invitation.revoked_at = timezone.now()
-            old_invitation.save(update_fields=('revoked_at',))
+            Organization.objects.select_for_update().get(pk=organization.pk)
+            old_invitation = get_object_or_404(
+                OrganizationInvitation.objects.select_for_update(),
+                pk=invitation_pk, organization=organization,
+            )
+            if old_invitation.accepted_at:
+                messages.info(request, 'This invitation has already been accepted.')
+                return redirect('projects:company_team', slug=organization.slug)
+            if organization.memberships.filter(
+                user__email__iexact=old_invitation.email, is_active=True,
+                role__in=OrganizationMembership.INTERNAL_ROLES,
+            ).exists():
+                messages.info(request, 'This person is already an active team member.')
+                return redirect('projects:company_team', slug=organization.slug)
+            if organization.team_invitations.filter(
+                email__iexact=old_invitation.email, pk__gt=old_invitation.pk,
+            ).exists():
+                messages.info(
+                    request,
+                    'A newer invitation already exists for this email. '
+                    'Use the latest invitation row; no additional email was sent.',
+                )
+                return redirect('projects:company_team', slug=organization.slug)
+            if not old_invitation.revoked_at:
+                old_invitation.revoked_at = timezone.now()
+                old_invitation.save(update_fields=('revoked_at',))
             invitation = OrganizationInvitation.objects.create(
                 organization=organization,
                 email=old_invitation.email,
@@ -5547,10 +5583,12 @@ class TeamInvitationResendView(LoginRequiredMixin, View):
 class TeamInvitationRevokeView(LoginRequiredMixin, View):
     http_method_names = ('post',)
 
+    @transaction.atomic
     def post(self, request, slug, invitation_pk):
         organization = managed_organization_or_404(request.user, slug)
+        Organization.objects.select_for_update().get(pk=organization.pk)
         invitation = get_object_or_404(
-            OrganizationInvitation,
+            OrganizationInvitation.objects.select_for_update(),
             pk=invitation_pk,
             organization=organization,
         )
