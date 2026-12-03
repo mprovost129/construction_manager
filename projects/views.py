@@ -3990,9 +3990,14 @@ class SelectionOptionAttachmentView(LoginRequiredMixin, View):
         if request.GET.get('inline') == '1' and request.GET.get('download') != '1':
             return inline_document_response(option.attachment)
         if request.GET.get('download') != '1':
+            kind = preview_type(option.attachment)
+            # Open PDFs as top-level documents. Embedded PDF viewers can remain
+            # blank even when the same authenticated file opens correctly.
+            if kind == 'application/pdf':
+                return inline_document_response(option.attachment)
             return render(request, 'projects/selection_document_viewer.html', {
                 'project': project, 'selection': selection, 'option': option,
-                'filename': filename, 'preview_type': preview_type(option.attachment),
+                'filename': filename, 'preview_type': kind,
             })
         content_type, _ = mimetypes.guess_type(filename)
         return FileResponse(

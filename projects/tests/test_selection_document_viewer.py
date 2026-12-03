@@ -33,12 +33,10 @@ class SelectionDocumentViewerTests(TestCase):
 
     def test_pdf_viewer_and_private_stream_with_optional_download(self):
         response = self.client.get(self.url)
-        self.assertContains(response, '<iframe')
-        self.assertContains(response, 'Back to selection')
-        self.assertContains(response, '?download=1')
-        self.assertNotIn('Content-Disposition', response)
-        self.assertNotContains(response, 'Estimated cost')
-        self.assertEqual(response['X-Frame-Options'], 'DENY')
+        self.assertEqual(response['Content-Type'], 'application/pdf')
+        self.assertTrue(response['Content-Disposition'].startswith('inline;'))
+        self.assertTrue(b''.join(response.streaming_content).startswith(b'%PDF-'))
+        response.close()
         inline = self.client.get(self.url + '?inline=1')
         self.assertTrue(inline.streaming)
         self.assertEqual(inline['Content-Type'], 'application/pdf')
@@ -94,7 +92,9 @@ class SelectionDocumentViewerTests(TestCase):
         for suffix in ('', '?inline=1', '?download=1'):
             self.assertIn(self.client.get(self.url + suffix).status_code, (403, 404))
         self.client.force_login(self.staff_user)
-        self.assertContains(self.client.get(self.url), 'Document viewer')
+        response = self.client.get(self.url)
+        self.assertEqual(response['Content-Type'], 'application/pdf')
+        response.close()
         self.selection.archived_at = timezone.now()
         self.selection.save(update_fields=['archived_at'])
         self.assertEqual(self.client.get(self.url).status_code, 404)
@@ -108,3 +108,4 @@ class SelectionDocumentViewerTests(TestCase):
         self.option.attachment = ''
         self.option.save(update_fields=['attachment'])
         self.assertEqual(self.client.get(self.url).status_code, 404)
+
