@@ -3985,6 +3985,15 @@ class SelectionOptionAttachmentView(LoginRequiredMixin, View):
         if not option.attachment:
             raise Http404
         filename = Path(option.attachment.name).name
+        from .document_viewer import inline_document_response, preview_type
+
+        if request.GET.get('inline') == '1' and request.GET.get('download') != '1':
+            return inline_document_response(option.attachment)
+        if request.GET.get('download') != '1':
+            return render(request, 'projects/selection_document_viewer.html', {
+                'project': project, 'selection': selection, 'option': option,
+                'filename': filename, 'preview_type': preview_type(option.attachment),
+            })
         content_type, _ = mimetypes.guess_type(filename)
         return FileResponse(
             option.attachment.open('rb'),

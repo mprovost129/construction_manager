@@ -1,0 +1,5 @@
+.document-viewer__filename { overflow-wrap: anywhere; }
+.document-viewer__pdf { display: block; width: 100%; height: 78vh; min-height: 360px; border: 1px solid #bacdc5; border-radius: .5rem; background: #fff; }
+.document-viewer__image { padding: 1rem; background: #fff; border: 1px solid #bacdc5; border-radius: .5rem; text-align: center; }
+.document-viewer__image img { max-width: 100%; height: auto; }
+@media (max-width: 600px) { .document-viewer__pdf { height: 70vh; } }
