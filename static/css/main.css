@@ -1411,8 +1411,10 @@ select {
 }
 
 .selection-option footer { display: flex; gap: 0.5rem; margin-top: auto; }
-.selection-option__radio { position: relative; z-index: 2; width: 1.1rem; height: 1.1rem; }
-.selection-option__click-target { position: absolute; z-index: 1; inset: 0; cursor: pointer; }
+.selection-option__radio { width: 1.1rem; height: 1.1rem; flex-shrink: 0; }
+/* Keep choosing separate from opening documents, product links, and photos. */
+.selection-option__choose { display: flex; align-items: center; gap: .6rem; min-height: 44px; }
+.selection-option__choose label { cursor: pointer; margin: 0; padding: .5rem 0; }
 .selection-option__chosen { margin-top: auto; color: var(--color-primary); font-size: 0.85rem; font-weight: 700; }
 
 .schedule-calendar {
