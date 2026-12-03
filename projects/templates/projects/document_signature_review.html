@@ -7,7 +7,7 @@
 
 <section class="page-heading">
     <div><p class="eyebrow">Electronic signature request</p><h1>{{ document.title }}</h1><p class="text-secondary mb-0">Version {{ version.version_number }} · Requested by {{ signature_request.requested_by.email }}{% if signature_request.due_date %} · Due {{ signature_request.due_date|date:"M j, Y" }}{% endif %}</p></div>
-    <a class="btn btn-primary" href="{% url 'projects:document_download' project.pk document.pk version.pk %}"><i class="bi bi-download"></i> Download and review PDF</a>
+    <a class="btn btn-primary" href="{% url 'projects:document_view' project.pk document.pk version.pk %}" target="_blank" rel="noopener"><i class="bi bi-eye" aria-hidden="true"></i> View and review PDF</a>
 </section>
 
 {% if signature_request.message %}<div class="role-banner"><i class="bi bi-chat-left-text"></i><span>{{ signature_request.message }}</span></div>{% endif %}

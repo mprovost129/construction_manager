@@ -1,4 +1,5 @@
 from .document_groups import DocumentGroupManageView
+from .document_preview import ProjectDocumentPreviewView
 from django.urls import path
 
 from . import (
@@ -145,6 +146,11 @@ urlpatterns = [
         'projects/<int:pk>/documents/<int:document_pk>/versions/new/',
         views.ProjectDocumentVersionCreateView.as_view(),
         name='document_version_create',
+    ),
+    path(
+        'projects/<int:pk>/documents/<int:document_pk>/versions/<int:version_pk>/view/',
+        ProjectDocumentPreviewView.as_view(),
+        name='document_view',
     ),
     path(
         'projects/<int:pk>/documents/<int:document_pk>/versions/<int:version_pk>/download/',

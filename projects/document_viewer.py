@@ -23,13 +23,13 @@ def preview_type(file):
     return None
 
 
-def inline_document_response(file):
+def inline_document_response(file, *, filename=None):
     content_type = preview_type(file)
     if not content_type:
         raise Http404('Preview unavailable for this file.')
     response = FileResponse(
         file.open('rb'), as_attachment=False,
-        filename=Path(file.name).name, content_type=content_type,
+        filename=filename or Path(file.name).name, content_type=content_type,
     )
     response['Cache-Control'] = 'private, no-store'
     response['X-Content-Type-Options'] = 'nosniff'
