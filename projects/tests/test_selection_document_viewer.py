@@ -109,3 +109,30 @@ class SelectionDocumentViewerTests(TestCase):
         self.option.save(update_fields=['attachment'])
         self.assertEqual(self.client.get(self.url).status_code, 404)
 
+    def test_imported_history_exposes_supporting_document_without_new_approval(self):
+        self.selection.status = 'imported'
+        self.selection.opened_by = None
+        self.selection.opened_at = None
+        self.selection.import_source = {'source_key': 'blueprint-source'}
+        self.selection.imported_total = '1400.00'
+        self.selection.description = 'Internal source evidence: private builder cost'
+        self.selection.full_clean()
+        self.selection.save()
+        detail = reverse('projects:selection_detail', args=[self.project.pk, self.selection.pk])
+        for user in (self.staff_user, self.client_user):
+            self.client.force_login(user)
+            response = self.client.get(detail)
+            self.assertContains(response, 'View document')
+            self.assertContains(response, self.url)
+            self.assertNotContains(response, 'name="option"')
+            viewer = self.client.get(self.url)
+            self.assertEqual(viewer['Content-Type'], 'application/pdf')
+            viewer.close()
+        self.assertNotContains(response, 'private builder cost')
+        self.selection.refresh_from_db()
+        self.assertIsNone(self.selection.chosen_option_id)
+        self.assertIsNone(self.selection.selected_at)
+        self.assertEqual(str(self.selection.imported_total), '1400.00')
+        ProjectMembership.objects.filter(project=self.project, user=self.client_user).update(is_active=False)
+        for suffix in ('', '?inline=1', '?download=1'):
+            self.assertIn(self.client.get(self.url + suffix).status_code, (403, 404))
