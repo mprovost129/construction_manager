@@ -1,3 +1,4 @@
+import logging
 import mimetypes
 from io import BytesIO
 from pathlib import Path
@@ -10,7 +11,7 @@ from django.contrib.auth.mixins import LoginRequiredMixin
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.paginator import Paginator
 from django.db import transaction
-from django.db.models import Count, Max, OuterRef, Q, Subquery, Value
+from django.db.models import Count, Exists, Max, OuterRef, Q, Subquery, Value
 from django.db.models.functions import Coalesce
 from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -23,7 +24,15 @@ from reportlab.pdfgen import canvas
 
 from billing.access import can_use_invoices
 
+from .document_uploads import save_document_batch
+from .document_alerts import send_document_batch_notification
+from .document_groups import paginate_document_groups
+from .selection_notes import note_context, unread_note_alerts
+from .selection_messaging import conversation_context, conversation_url, save_selection_message, visible_conversations
+from .models import SelectionClientNote
+
 from .access import (
+    can_approve_for_project,
     can_invite_clients,
     can_manage_daily_logs,
     can_manage_organization,
@@ -38,12 +47,14 @@ from .access import (
     can_use_schedule,
     can_use_selections,
     can_view_project_budget,
+    can_view_reconciliation,
     internal_organizations_for_user,
     is_project_client,
     organization_membership_for,
     projects_for_user,
 )
 from .action_center import build_project_action_center
+from .choice_images import saved_choice_files
 from .financials import project_financial_summary
 from .forms import (
     ChangeOrderDecisionForm,
@@ -66,6 +77,7 @@ from .forms import (
     EstimateVoidForm,
     FinishSelectionForm,
     InvitationSignupForm,
+    OrganizationDisclosureForm,
     OrganizationTaxSettingsForm,
     ProjectCostEntryForm,
     ProjectDocumentCreateForm,
@@ -78,9 +90,13 @@ from .forms import (
     SelectionDecisionForm,
     SelectionOptionForm,
     SelectionPackageForm,
+    SelectionPublishForm,
     TeamInvitationForm,
     TeamMembershipForm,
 )
+from .image_previews import private_image_response
+from .message_content import mark_message_sent
+from .message_receipts import prepare_messages, record_project_delivery
 from .models import (
     ActivityEvent,
     ChangeOrder,
@@ -97,7 +113,9 @@ from .models import (
     EstimateDecision,
     EstimateLineItem,
     FinishSelection,
+    NotificationPreference,
     Organization,
+    OrganizationDisclosure,
     OrganizationInvitation,
     OrganizationMembership,
     Project,
@@ -117,6 +135,7 @@ from .schedule_calendar import (
     choose_calendar_month,
     shift_month,
 )
+from .selection_deadline import DeadlineForm
 from .services import (
     DOCUMENT_SIGNATURE_CONSENT,
     accept_organization_invitation,
@@ -133,7 +152,6 @@ from .services import (
     send_change_order_voided_notification,
     send_client_upload_notification,
     send_daily_log_published_notification,
-    send_document_available_notification,
     send_document_decision_notification,
     send_document_signature_request_notification,
     send_document_signature_result_notification,
@@ -141,6 +159,7 @@ from .services import (
     send_estimate_review_notification,
     send_estimate_voided_notification,
     send_message_notifications,
+    send_project_assignment_notification,
     send_project_invitation,
     send_selection_chosen_notification,
     send_selection_custom_request_notification,
@@ -149,6 +168,8 @@ from .services import (
     send_selection_voided_notification,
     send_team_invitation,
 )
+from .staff_access import staff_projects, visible_notifications
+from .update_photos import PhotoUploadFormMixin, photo_batch, save_update_photos
 
 
 def managed_project_or_404(user, pk):
@@ -193,7 +214,7 @@ def documents_project_or_404(user, pk):
 
 def visible_document_or_404(user, project, document_pk):
     queryset = ProjectDocument.objects.filter(project=project)
-    if is_project_client(user, project):
+    if can_approve_for_project(user, project):
         queryset = queryset.filter(client_visible=True)
     return get_object_or_404(queryset, pk=document_pk)
 
@@ -210,7 +231,7 @@ def change_orders_project_or_404(user, pk):
 
 def visible_change_order_or_404(user, project, change_order_pk):
     queryset = ChangeOrder.objects.filter(project=project)
-    if is_project_client(user, project):
+    if can_approve_for_project(user, project):
         queryset = queryset.exclude(status=ChangeOrder.Status.DRAFT)
     return get_object_or_404(queryset, pk=change_order_pk)
 
@@ -227,7 +248,7 @@ def estimates_project_or_404(user, pk):
 
 def visible_estimate_or_404(user, project, estimate_pk):
     queryset = Estimate.objects.filter(project=project)
-    if is_project_client(user, project):
+    if can_approve_for_project(user, project):
         queryset = queryset.exclude(status=Estimate.Status.DRAFT)
     return get_object_or_404(queryset, pk=estimate_pk)
 
@@ -237,7 +258,10 @@ def financials_project_or_404(user, pk):
         projects_for_user(user).select_related('organization'),
         pk=pk,
     )
-    if not can_use_estimates(user, project):
+    membership = organization_membership_for(user, project.organization)
+    if not (user.is_superuser or (
+        membership and membership.is_internal and membership.can_view_project_financials
+    )):
         raise PermissionDenied('You cannot access project financials.')
     return project
 
@@ -359,6 +383,7 @@ class ProjectDetailView(LoginRequiredMixin, DetailView):
         return projects_for_user(self.request.user).select_related('organization')
 
     def get_context_data(self, **kwargs):
+        from .project_lifecycle import admin_organizations, can_copy_project
         context = super().get_context_data(**kwargs)
         organization_membership = organization_membership_for(
             self.request.user, self.object.organization
@@ -389,9 +414,13 @@ class ProjectDetailView(LoginRequiredMixin, DetailView):
                 'organization_membership': organization_membership,
                 'project_membership': project_membership,
                 'internal_access': internal_access,
+                'viewer_is_internal': is_internal,
+                'can_use_staff_messages': staff_projects(self.request.user).filter(pk=self.object.pk).exists(),
                 'can_manage_project': can_manage_project(
                     self.request.user, self.object
                 ),
+                'can_copy_project': can_copy_project(self.request.user, self.object),
+                'can_delete_project': admin_organizations(self.request.user).filter(pk=self.object.organization_id).exists(),
                 'can_invite_clients': can_invite_clients(
                     self.request.user, self.object
                 ),
@@ -404,6 +433,7 @@ class ProjectDetailView(LoginRequiredMixin, DetailView):
                 'can_use_change_orders': can_use_change_orders(
                     self.request.user, self.object
                 ),
+                'selection_note_alerts': unread_note_alerts(self.request.user, self.object),
                 'can_use_selections': can_use_selections(
                     self.request.user, self.object
                 ),
@@ -424,6 +454,7 @@ class ProjectDetailView(LoginRequiredMixin, DetailView):
                 'action_count': (
                     action_center['action_count'] if action_center else 0
                 ),
+                'can_view_reconciliation': can_view_reconciliation(self.request.user, self.object),
                 'can_view_project_financials': bool(
                     self.request.user.is_superuser
                     or (
@@ -445,6 +476,8 @@ class ProjectFinancialSummaryView(LoginRequiredMixin, TemplateView):
     template_name = 'projects/financial_summary.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = financials_project_or_404(request.user, kwargs['pk'])
         return super().dispatch(request, *args, **kwargs)
 
@@ -474,12 +507,49 @@ class ProjectFinancialSummaryView(LoginRequiredMixin, TemplateView):
         return context
 
 
+class ProjectReconciliationView(LoginRequiredMixin, TemplateView):
+    template_name = 'projects/reconciliation.html'
+
+    def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
+        self.project = get_object_or_404(projects_for_user(request.user).select_related('organization'), pk=kwargs['pk'])
+        if not can_view_reconciliation(request.user, self.project):
+            raise PermissionDenied('You cannot access this project reconciliation.')
+        return super().dispatch(request, *args, **kwargs)
+
+    def get_context_data(self, **kwargs):
+        from .reconciliation import project_reconciliation
+        context = super().get_context_data(**kwargs)
+        context.update(project=self.project, report=project_reconciliation(self.project, client_view=is_project_client(self.request.user, self.project)),
+                       viewer_is_client=is_project_client(self.request.user, self.project),
+                       generated_at=timezone.now())
+        return context
+
+    def get(self, request, *args, **kwargs):
+        context = self.get_context_data(**kwargs)
+        if request.GET.get('download') == 'csv':
+            from .reconciliation_export import reconciliation_csv
+            response = HttpResponse(reconciliation_csv(context['project'], context['report']),
+                                    content_type='text/csv; charset=utf-8')
+            response['Content-Disposition'] = f'attachment; filename="project-{self.project.pk}-reconciliation.csv"'
+            response['Cache-Control'] = 'private, no-store'
+            return response
+        response = self.render_to_response(context)
+        response['Cache-Control'] = 'private, no-store'
+        return response
+
+
 class ProjectCostEntryCreateView(LoginRequiredMixin, FormView):
     form_class = ProjectCostEntryForm
     template_name = 'projects/project_cost_entry_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
+        if not can_view_project_budget(request.user, self.project):
+            raise PermissionDenied('Budget access is required to record costs.')
         return super().dispatch(request, *args, **kwargs)
 
     def get_form_kwargs(self):
@@ -512,6 +582,8 @@ class ProjectCostEntryDeleteView(LoginRequiredMixin, View):
 
     def post(self, request, pk, entry_pk):
         project = managed_project_or_404(request.user, pk)
+        if not can_view_project_budget(request.user, project):
+            raise PermissionDenied('Budget access is required to remove costs.')
         entry = get_object_or_404(ProjectCostEntry, project=project, pk=entry_pk)
         delete_cost_entry(entry_id=entry.pk, actor=request.user)
         messages.success(request, 'Cost entry removed.')
@@ -522,6 +594,8 @@ class ProjectActionCenterView(LoginRequiredMixin, TemplateView):
     template_name = 'projects/action_center.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = action_center_project_or_404(request.user, kwargs['pk'])
         return super().dispatch(request, *args, **kwargs)
 
@@ -541,6 +615,8 @@ class ProjectMessageListView(LoginRequiredMixin, TemplateView):
     paginate_by = 20
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = messaging_project_or_404(request.user, kwargs['pk'])
         return super().dispatch(request, *args, **kwargs)
 
@@ -553,7 +629,7 @@ class ProjectMessageListView(LoginRequiredMixin, TemplateView):
             if requested_status in ConversationThread.Status.values
             else ''
         )
-        threads = self.project.conversation_threads.select_related('created_by')
+        threads = visible_conversations(self.project.conversation_threads.select_related('created_by', 'selection'))
         if message_search:
             threads = threads.filter(
                 Q(subject__icontains=message_search)
@@ -613,6 +689,8 @@ class ProjectMessageCreateView(LoginRequiredMixin, FormView):
     template_name = 'projects/message_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = messaging_project_or_404(request.user, kwargs['pk'])
         return super().dispatch(request, *args, **kwargs)
 
@@ -629,6 +707,13 @@ class ProjectMessageCreateView(LoginRequiredMixin, FormView):
 
     def form_valid(self, form):
         with transaction.atomic():
+            get_user_model().objects.select_for_update().get(pk=self.request.user.pk)
+            existing = ConversationMessage.objects.filter(author=self.request.user, submission_id=form.cleaned_data['submission_id']).select_related('thread').first()
+            if existing:
+                if existing.thread.project_id != self.project.pk:
+                    raise PermissionDenied('This message was already sent in another project.')
+                mark_message_sent(self.request, form.cleaned_data['submission_id'])
+                return redirect('projects:message_thread', pk=self.project.pk, thread_pk=existing.thread_id)
             thread = ConversationThread.objects.create(
                 project=self.project,
                 subject=form.cleaned_data['subject'].strip(),
@@ -638,9 +723,12 @@ class ProjectMessageCreateView(LoginRequiredMixin, FormView):
                 thread=thread,
                 author=self.request.user,
                 body=form.cleaned_data['body'],
+                body_html=form.cleaned_data['body_html'],
+                submission_id=form.cleaned_data['submission_id'],
             )
             message.full_clean()
             message.save()
+            record_project_delivery(message)
             record_activity(
                 organization=self.project.organization,
                 project=self.project,
@@ -658,6 +746,7 @@ class ProjectMessageCreateView(LoginRequiredMixin, FormView):
             new_thread=True,
         )
         warn_if_notification_failed(self.request, delivery_result)
+        mark_message_sent(self.request, form.cleaned_data['submission_id'])
         messages.success(self.request, 'Conversation started.')
         return redirect(
             'projects:message_thread', pk=self.project.pk, thread_pk=thread.pk
@@ -670,7 +759,7 @@ class ProjectMessageThreadView(LoginRequiredMixin, View):
     def get_objects(self, request, pk, thread_pk):
         project = messaging_project_or_404(request.user, pk)
         thread = get_object_or_404(
-            ConversationThread.objects.select_related('created_by'),
+            visible_conversations(ConversationThread.objects.select_related('created_by', 'selection')),
             pk=thread_pk,
             project=project,
         )
@@ -683,7 +772,7 @@ class ProjectMessageThreadView(LoginRequiredMixin, View):
             {
                 'project': project,
                 'thread': thread,
-                'thread_messages': thread.messages.select_related('author'),
+                'thread_messages': prepare_messages(thread.messages.select_related('author').prefetch_related('receipts__recipient'), request),
                 'form': form or ConversationReplyForm(),
                 'can_manage_project': can_manage_project(request.user, project),
                 'viewer_is_client': is_project_client(request.user, project),
@@ -692,10 +781,14 @@ class ProjectMessageThreadView(LoginRequiredMixin, View):
 
     def get(self, request, pk, thread_pk):
         project, thread = self.get_objects(request, pk, thread_pk)
+        if thread.selection_id:
+            return redirect(conversation_url(thread))
         return self.render_thread(request, project, thread)
 
     def post(self, request, pk, thread_pk):
         project, thread = self.get_objects(request, pk, thread_pk)
+        if thread.selection_id:
+            raise PermissionDenied('Reply from the selection page for this conversation.')
         if thread.status == ConversationThread.Status.CLOSED:
             messages.error(request, 'This conversation is closed. It must be reopened before replying.')
             return redirect(
@@ -705,11 +798,23 @@ class ProjectMessageThreadView(LoginRequiredMixin, View):
         if not form.is_valid():
             return self.render_thread(request, project, thread, form=form)
         with transaction.atomic():
+            get_user_model().objects.select_for_update().get(pk=request.user.pk)
+            thread = get_object_or_404(ConversationThread.objects.select_for_update(), pk=thread.pk, project=project)
+            if thread.status == ConversationThread.Status.CLOSED:
+                messages.error(request, 'This conversation was closed. Your reply was not sent.')
+                return self.render_thread(request, project, thread, form=form)
+            existing = ConversationMessage.objects.filter(author=request.user, submission_id=form.cleaned_data['submission_id']).first()
+            if existing:
+                if existing.thread_id != thread.pk:
+                    raise PermissionDenied('This message was already sent in another conversation.')
+                mark_message_sent(request, form.cleaned_data['submission_id'])
+                return redirect('projects:message_thread', pk=project.pk, thread_pk=thread.pk)
             message = form.save(commit=False)
             message.thread = thread
             message.author = request.user
             message.full_clean()
             message.save()
+            record_project_delivery(message)
             ConversationThread.objects.filter(pk=thread.pk).update(
                 updated_at=timezone.now()
             )
@@ -723,6 +828,7 @@ class ProjectMessageThreadView(LoginRequiredMixin, View):
             )
         delivery_result = send_message_notifications(request, message)
         warn_if_notification_failed(request, delivery_result)
+        mark_message_sent(request, form.cleaned_data['submission_id'])
         messages.success(request, 'Reply sent.')
         return redirect(
             'projects:message_thread', pk=project.pk, thread_pk=thread.pk
@@ -734,12 +840,14 @@ class ProjectDocumentListView(LoginRequiredMixin, TemplateView):
     paginate_by = 20
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = documents_project_or_404(request.user, kwargs['pk'])
         return super().dispatch(request, *args, **kwargs)
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        viewer_is_client = is_project_client(self.request.user, self.project)
+        viewer_is_client = can_approve_for_project(self.request.user, self.project)
         can_manage = can_manage_project(self.request.user, self.project)
         document_search = self.request.GET.get('q', '').strip()[:100]
         requested_category = self.request.GET.get('category', '').strip()
@@ -754,14 +862,18 @@ class ProjectDocumentListView(LoginRequiredMixin, TemplateView):
             if can_manage and requested_visibility in ('shared', 'internal')
             else ''
         )
-        documents = self.project.documents.prefetch_related(
-            'versions__decisions'
-        )
+        documents = self.project.documents.all()
+        group_filter = self.request.GET.get('group', '')
+        if group_filter.isdecimal() and len(group_filter) <= 10:
+            documents = documents.filter(group_id=int(group_filter))
+        else:
+            group_filter = ''
         if viewer_is_client:
             documents = documents.filter(client_visible=True)
         if document_search:
             documents = documents.filter(
-                Q(title__icontains=document_search)
+                Q(group__name__icontains=document_search)
+                | Q(title__icontains=document_search)
                 | Q(description__icontains=document_search)
                 | Q(versions__original_filename__icontains=document_search)
             ).distinct()
@@ -772,10 +884,9 @@ class ProjectDocumentListView(LoginRequiredMixin, TemplateView):
                 client_visible=document_visibility == 'shared'
             )
 
-        page_obj = Paginator(documents, self.paginate_by).get_page(
-            self.request.GET.get('page')
+        page_obj, document_boxes, documents, document_count = paginate_document_groups(
+            documents, self.request.GET.get('page'), self.paginate_by,
         )
-        documents = page_obj.object_list
         for document in documents:
             version = document.latest_version
             document.current_version = version
@@ -802,7 +913,7 @@ class ProjectDocumentListView(LoginRequiredMixin, TemplateView):
                 else:
                     document.approval_status = 'Awaiting decision'
                     document.approval_status_class = 'status-pill--on_hold'
-        query_params = {}
+        query_params = {'group': group_filter} if group_filter else {}
         if document_search:
             query_params['q'] = document_search
         if document_category:
@@ -813,17 +924,22 @@ class ProjectDocumentListView(LoginRequiredMixin, TemplateView):
             {
                 'project': self.project,
                 'documents': documents,
+                'document_boxes': document_boxes,
+                'document_count': document_count,
                 'page_obj': page_obj,
                 'document_search': document_search,
                 'document_category': document_category,
                 'document_category_choices': ProjectDocument.Category.choices,
                 'document_visibility': document_visibility,
                 'has_document_filters': bool(
-                    document_search or document_category or document_visibility
+                    document_search or document_category or document_visibility or group_filter
                 ),
                 'document_querystring': urlencode(query_params),
                 'can_manage_project': can_manage,
-                'can_upload_files': viewer_is_client,
+                'can_upload_files': is_project_client(
+                    self.request.user,
+                    self.project,
+                ),
             }
         )
         return context
@@ -834,8 +950,13 @@ class ProjectDocumentCreateView(LoginRequiredMixin, FormView):
     template_name = 'projects/document_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         return super().dispatch(request, *args, **kwargs)
+
+    def get_form_kwargs(self):
+        return {**super().get_form_kwargs(), 'project': self.project}
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -843,45 +964,25 @@ class ProjectDocumentCreateView(LoginRequiredMixin, FormView):
         return context
 
     def form_valid(self, form):
-        upload = form.cleaned_data['file']
-        with transaction.atomic():
-            document = form.save(commit=False)
-            document.project = self.project
-            document.created_by = self.request.user
-            document.required_approvals = form.cleaned_data['required_approvals']
-            document.full_clean()
-            document.save()
-            version = ProjectDocumentVersion.objects.create(
-                document=document,
-                version_number=1,
-                file=upload,
-                original_filename=upload.name,
-                notes=form.cleaned_data['version_notes'],
-                uploaded_by=self.request.user,
+        try:
+            versions = save_document_batch(
+                project=self.project, user=self.request.user, data=form.cleaned_data,
             )
-            record_activity(
-                organization=self.project.organization,
-                project=self.project,
-                actor=self.request.user,
-                event_type=ActivityEvent.Type.DOCUMENT_CREATED,
-                summary=f'{self.request.user.email} added "{document.title}".',
-                metadata={
-                    'document_id': document.pk,
-                    'version_id': version.pk,
-                    'version_number': version.version_number,
-                },
-            )
-        delivery_result = send_document_available_notification(
-            self.request,
-            version,
+        except Exception:
+            logging.getLogger(__name__).exception('Project document batch upload failed.')
+            form.add_error(None, 'The documents could not be saved. No documents were added. '
+                           'Please select the files again and retry.')
+            return self.form_invalid(form)
+        delivery_result = send_document_batch_notification(
+            self.request, versions, form.cleaned_data['notification_audience'],
         )
         warn_if_notification_failed(self.request, delivery_result)
-        messages.success(self.request, f'{document.title} was uploaded.')
-        return redirect(
-            'projects:document_detail',
-            pk=self.project.pk,
-            document_pk=document.pk,
-        )
+        if len(versions) == 1:
+            document = versions[0].document
+            messages.success(self.request, f'{document.title} was uploaded.')
+            return redirect('projects:document_detail', pk=self.project.pk, document_pk=document.pk)
+        messages.success(self.request, f'{len(versions)} documents were uploaded.')
+        return redirect('projects:document_list', pk=self.project.pk)
 
 
 class ClientProjectUploadView(LoginRequiredMixin, FormView):
@@ -889,6 +990,8 @@ class ClientProjectUploadView(LoginRequiredMixin, FormView):
     template_name = 'projects/client_upload_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = documents_project_or_404(request.user, kwargs['pk'])
         if not is_project_client(request.user, self.project):
             raise PermissionDenied('Only assigned clients can use the client upload area.')
@@ -949,6 +1052,8 @@ class ProjectDocumentDetailView(LoginRequiredMixin, TemplateView):
     template_name = 'projects/document_detail.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = documents_project_or_404(request.user, kwargs['pk'])
         self.document = visible_document_or_404(
             request.user, self.project, kwargs['document_pk']
@@ -964,7 +1069,7 @@ class ProjectDocumentDetailView(LoginRequiredMixin, TemplateView):
             'signature_requests__events__actor',
         ).select_related('uploaded_by')
         current_version = versions.first()
-        viewer_is_client = is_project_client(self.request.user, self.project)
+        viewer_is_client = can_approve_for_project(self.request.user, self.project)
         viewer_decision = None
         viewer_signature_request = None
         if current_version:
@@ -995,7 +1100,9 @@ class ProjectDocumentDetailView(LoginRequiredMixin, TemplateView):
                     and self.document.requires_client_approval
                     and not viewer_decision
                 ),
-                'decision_form': DocumentDecisionForm(),
+                'decision_form': DocumentDecisionForm(initial={
+                    'version_id': current_version.pk if current_version else None,
+                }),
             }
         )
         return context
@@ -1006,11 +1113,16 @@ class ProjectDocumentVersionCreateView(LoginRequiredMixin, FormView):
     template_name = 'projects/document_version_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         self.document = get_object_or_404(
             ProjectDocument, project=self.project, pk=kwargs['document_pk']
         )
         return super().dispatch(request, *args, **kwargs)
+
+    def get_form_kwargs(self):
+        return {**super().get_form_kwargs(), 'document': self.document}
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -1047,9 +1159,8 @@ class ProjectDocumentVersionCreateView(LoginRequiredMixin, FormView):
                     'version_number': version.version_number,
                 },
             )
-        delivery_result = send_document_available_notification(
-            self.request,
-            version,
+        delivery_result = send_document_batch_notification(
+            self.request, [version], form.cleaned_data['notification_audience'],
         )
         warn_if_notification_failed(self.request, delivery_result)
         messages.success(self.request, f'Version {version.version_number} uploaded.')
@@ -1076,35 +1187,59 @@ class ProjectDocumentDownloadView(LoginRequiredMixin, View):
         )
 
 
+class ProjectDocumentPublicShareView(LoginRequiredMixin, View):
+    http_method_names = ('post',)
+
+    def post(self, request, pk, document_pk, version_pk):
+        # Retire the old endpoint without allowing old links or admin POSTs to
+        # reopen anonymous access. Downloads require project authorization.
+        raise Http404
+
+
+class PublicDocumentView(View):
+    def get(self, request, token):
+        raise Http404
+
+    def post(self, request, token):
+        raise Http404
+
+
+class PublicDocumentDownloadView(PublicDocumentView):
+    pass
+
+
 class ProjectDocumentDecisionView(LoginRequiredMixin, View):
     http_method_names = ('post',)
 
     def post(self, request, pk, document_pk):
         project = documents_project_or_404(request.user, pk)
-        if not is_project_client(request.user, project):
-            raise PermissionDenied('Only project clients can record a decision.')
-        document = get_object_or_404(
-            ProjectDocument,
-            pk=document_pk,
-            project=project,
-            client_visible=True,
-            requires_client_approval=True,
-        )
-        version = document.latest_version
-        if not version:
-            raise PermissionDenied('This document does not have a version to review.')
-        if version.decisions.filter(decided_by=request.user).exists():
-            messages.info(request, 'Your decision for this version is already recorded.')
-            return redirect(
-                'projects:document_detail', pk=project.pk, document_pk=document.pk
-            )
-        form = DocumentDecisionForm(request.POST)
-        if not form.is_valid():
-            messages.error(request, 'Choose approve or decline before submitting.')
-            return redirect(
-                'projects:document_detail', pk=project.pk, document_pk=document.pk
-            )
+        if not can_approve_for_project(request.user, project):
+            raise PermissionDenied('Only project clients and authorized signers can record a decision.')
         with transaction.atomic():
+            # Version uploads lock this same parent row. Keep the version check,
+            # duplicate check and decision together so neither can race an upload.
+            document = get_object_or_404(
+                ProjectDocument.objects.select_for_update(),
+                pk=document_pk, project=project, client_visible=True,
+                requires_client_approval=True,
+            )
+            version = document.latest_version
+            if not version:
+                raise PermissionDenied('This document does not have a version to review.')
+            form = DocumentDecisionForm(request.POST)
+            if not form.is_valid():
+                messages.error(request, (
+                    'Refresh this page and review the current version before recording your decision.'
+                    if 'version_id' in form.errors
+                    else 'Choose approve or decline before submitting.'
+                ))
+                return redirect('projects:document_detail', pk=project.pk, document_pk=document.pk)
+            if form.cleaned_data['version_id'] != version.pk:
+                messages.warning(request, 'A newer document version is available. Review and download the current version before recording your decision. No decision was saved.')
+                return redirect('projects:document_detail', pk=project.pk, document_pk=document.pk)
+            if version.decisions.filter(decided_by=request.user).exists():
+                messages.info(request, 'Your decision for this version is already recorded.')
+                return redirect('projects:document_detail', pk=project.pk, document_pk=document.pk)
             decision = form.save(commit=False)
             decision.version = version
             decision.decided_by = request.user
@@ -1139,6 +1274,8 @@ class ProjectDocumentSignatureRequestCreateView(LoginRequiredMixin, FormView):
     template_name = 'projects/document_signature_request_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         self.document = get_object_or_404(
             ProjectDocument,
@@ -1235,7 +1372,10 @@ class ProjectDocumentSignatureReviewView(LoginRequiredMixin, FormView):
     template_name = 'projects/document_signature_review.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = documents_project_or_404(request.user, kwargs['pk'])
+        visible_document_or_404(request.user, self.project, kwargs['document_pk'])
         self.signature_request = get_object_or_404(
             DocumentSignatureRequest.objects.select_related(
                 'version__document', 'signer', 'requested_by'
@@ -1244,7 +1384,7 @@ class ProjectDocumentSignatureReviewView(LoginRequiredMixin, FormView):
             version__document_id=kwargs['document_pk'],
             version__document__project=self.project,
         )
-        if request.user != self.signature_request.signer or not is_project_client(
+        if request.user != self.signature_request.signer or not can_approve_for_project(
             request.user, self.project
         ):
             raise PermissionDenied(
@@ -1253,11 +1393,12 @@ class ProjectDocumentSignatureReviewView(LoginRequiredMixin, FormView):
         return super().dispatch(request, *args, **kwargs)
 
     def get(self, request, *args, **kwargs):
-        record_signature_event(
-            self.signature_request,
-            DocumentSignatureEvent.Type.VIEWED,
-            request,
-        )
+        if not getattr(request, 'client_preview_active', False):
+            record_signature_event(
+                self.signature_request,
+                DocumentSignatureEvent.Type.VIEWED,
+                request,
+            )
         return super().get(request, *args, **kwargs)
 
     def get_context_data(self, **kwargs):
@@ -1274,6 +1415,11 @@ class ProjectDocumentSignatureReviewView(LoginRequiredMixin, FormView):
 
     def form_valid(self, form):
         with transaction.atomic():
+            get_object_or_404(
+                ProjectDocument.objects.select_for_update(),
+                pk=self.signature_request.version.document_id,
+                project=self.project, client_visible=True,
+            )
             signature_request = DocumentSignatureRequest.objects.select_for_update().get(
                 pk=self.signature_request.pk
             )
@@ -1402,6 +1548,7 @@ class ProjectDocumentSignatureCancelView(LoginRequiredMixin, View):
 class ProjectDocumentSignatureCertificateView(LoginRequiredMixin, View):
     def get(self, request, pk, document_pk, signature_request_pk):
         project = documents_project_or_404(request.user, pk)
+        visible_document_or_404(request.user, project, document_pk)
         signature_request = get_object_or_404(
             DocumentSignatureRequest.objects.select_related(
                 'version__document', 'signer', 'requested_by'
@@ -1490,6 +1637,8 @@ class ChangeOrderListView(LoginRequiredMixin, TemplateView):
     template_name = 'projects/change_order_list.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = change_orders_project_or_404(request.user, kwargs['pk'])
         return super().dispatch(request, *args, **kwargs)
 
@@ -1498,7 +1647,7 @@ class ChangeOrderListView(LoginRequiredMixin, TemplateView):
         change_orders = self.project.change_orders.select_related(
             'created_by', 'decided_by'
         )
-        if is_project_client(self.request.user, self.project):
+        if can_approve_for_project(self.request.user, self.project):
             change_orders = change_orders.exclude(status=ChangeOrder.Status.DRAFT)
         context.update(
             {
@@ -1517,6 +1666,8 @@ class ChangeOrderCreateView(LoginRequiredMixin, FormView):
     template_name = 'projects/change_order_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         return super().dispatch(request, *args, **kwargs)
 
@@ -1635,6 +1786,8 @@ class ChangeOrderUpdateView(LoginRequiredMixin, FormView):
     template_name = 'projects/change_order_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         self.change_order = get_object_or_404(
             ChangeOrder,
@@ -1700,6 +1853,8 @@ class ChangeOrderDetailView(LoginRequiredMixin, TemplateView):
     template_name = 'projects/change_order_detail.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = change_orders_project_or_404(request.user, kwargs['pk'])
         self.change_order = visible_change_order_or_404(
             request.user, self.project, kwargs['change_order_pk']
@@ -1708,7 +1863,7 @@ class ChangeOrderDetailView(LoginRequiredMixin, TemplateView):
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        viewer_is_client = is_project_client(self.request.user, self.project)
+        viewer_is_client = can_approve_for_project(self.request.user, self.project)
         can_manage = can_manage_project(self.request.user, self.project)
         decisions = list(
             self.change_order.decisions.select_related('decided_by')
@@ -1724,6 +1879,9 @@ class ChangeOrderDetailView(LoginRequiredMixin, TemplateView):
                 'project': self.project,
                 'change_order': self.change_order,
                 'can_manage_project': can_manage,
+                'can_manage_disclosures': can_manage_organization(
+                    self.request.user, self.project.organization
+                ),
                 'can_decide': bool(
                     viewer_is_client
                     and self.change_order.status == ChangeOrder.Status.PENDING
@@ -1736,6 +1894,14 @@ class ChangeOrderDetailView(LoginRequiredMixin, TemplateView):
                 'replacement': getattr(self.change_order, 'replaced_by', None),
                 'source_invoice': getattr(self.change_order, 'invoice', None),
                 'credit_memo': getattr(self.change_order, 'credit_memo', None),
+                'active_change_order_disclosures': (
+                    self.project.organization.disclosures.filter(
+                        is_active=True,
+                        include_on_change_orders=True,
+                    )
+                    if can_manage and self.change_order.status == ChangeOrder.Status.DRAFT
+                    else OrganizationDisclosure.objects.none()
+                ),
                 'void_form': (
                     ChangeOrderVoidForm()
                     if can_manage
@@ -1774,12 +1940,20 @@ class ChangeOrderSubmitView(LoginRequiredMixin, View):
             change_order.status = ChangeOrder.Status.PENDING
             change_order.submitted_by = request.user
             change_order.submitted_at = timezone.now()
+            change_order.disclosure_snapshot = '\n\n'.join(
+                f'{disclosure.title}\n{disclosure.body}'
+                for disclosure in project.organization.disclosures.filter(
+                    is_active=True,
+                    include_on_change_orders=True,
+                )
+            )
             change_order.full_clean()
             change_order.save(
                 update_fields=(
                     'status',
                     'submitted_by',
                     'submitted_at',
+                    'disclosure_snapshot',
                     'updated_at',
                 )
             )
@@ -1815,7 +1989,7 @@ class ChangeOrderDecisionView(LoginRequiredMixin, View):
 
     def post(self, request, pk, change_order_pk):
         project = change_orders_project_or_404(request.user, pk)
-        if not is_project_client(request.user, project):
+        if not can_approve_for_project(request.user, project):
             raise PermissionDenied('Only assigned clients can record a decision.')
         form = ChangeOrderDecisionForm(request.POST)
         if not form.is_valid():
@@ -2155,6 +2329,8 @@ class ChangeOrderLineItemCreateView(LoginRequiredMixin, FormView):
     template_name = 'projects/change_order_line_item_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         self.change_order = get_object_or_404(
             ChangeOrder,
@@ -2229,6 +2405,8 @@ class ChangeOrderLineItemUpdateView(LoginRequiredMixin, FormView):
     template_name = 'projects/change_order_line_item_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         self.change_order = get_object_or_404(
             ChangeOrder,
@@ -2355,13 +2533,15 @@ class EstimateListView(LoginRequiredMixin, TemplateView):
     template_name = 'projects/estimate_list.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = estimates_project_or_404(request.user, kwargs['pk'])
         return super().dispatch(request, *args, **kwargs)
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         estimates = self.project.estimates.select_related('created_by', 'decided_by')
-        if is_project_client(self.request.user, self.project):
+        if can_approve_for_project(self.request.user, self.project):
             estimates = estimates.exclude(status=Estimate.Status.DRAFT)
         context.update(
             {
@@ -2380,6 +2560,8 @@ class EstimateCreateView(LoginRequiredMixin, FormView):
     template_name = 'projects/estimate_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         return super().dispatch(request, *args, **kwargs)
 
@@ -2429,6 +2611,8 @@ class EstimateUpdateView(LoginRequiredMixin, FormView):
     template_name = 'projects/estimate_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         self.estimate = get_object_or_404(
             Estimate,
@@ -2488,6 +2672,8 @@ class EstimateDetailView(LoginRequiredMixin, TemplateView):
     template_name = 'projects/estimate_detail.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = estimates_project_or_404(request.user, kwargs['pk'])
         self.estimate = visible_estimate_or_404(
             request.user, self.project, kwargs['estimate_pk']
@@ -2496,7 +2682,7 @@ class EstimateDetailView(LoginRequiredMixin, TemplateView):
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        viewer_is_client = is_project_client(self.request.user, self.project)
+        viewer_is_client = can_approve_for_project(self.request.user, self.project)
         can_manage = can_manage_project(self.request.user, self.project)
         decisions = list(self.estimate.decisions.select_related('decided_by'))
         progress = evaluate_approval_progress(
@@ -2585,7 +2771,7 @@ class EstimateDecisionView(LoginRequiredMixin, View):
 
     def post(self, request, pk, estimate_pk):
         project = estimates_project_or_404(request.user, pk)
-        if not is_project_client(request.user, project):
+        if not can_approve_for_project(request.user, project):
             raise PermissionDenied('Only assigned clients can record a decision.')
         form = EstimateDecisionForm(request.POST)
         if not form.is_valid():
@@ -2852,6 +3038,8 @@ class EstimateLineItemCreateView(LoginRequiredMixin, FormView):
     template_name = 'projects/estimate_line_item_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         self.estimate = get_object_or_404(
             Estimate,
@@ -2915,6 +3103,8 @@ class EstimateLineItemUpdateView(LoginRequiredMixin, FormView):
     template_name = 'projects/estimate_line_item_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         self.estimate = get_object_or_404(
             Estimate,
@@ -3027,37 +3217,15 @@ class FinishSelectionListView(LoginRequiredMixin, TemplateView):
     template_name = 'projects/selection_list.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = selections_project_or_404(request.user, kwargs['pk'])
         return super().dispatch(request, *args, **kwargs)
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        selections = self.project.finish_selections.select_related(
-            'chosen_option', 'selected_by', 'package'
-        )
-        if is_project_client(self.request.user, self.project):
-            selections = selections.exclude(status=FinishSelection.Status.DRAFT)
-        packages = {}
-        standalone = []
-        for selection in selections:
-            if selection.package_id:
-                packages.setdefault(selection.package, []).append(selection)
-            else:
-                standalone.append(selection)
-        package_groups = sorted(
-            packages.items(), key=lambda item: item[0].title.lower()
-        )
-        context.update(
-            {
-                'project': self.project,
-                'selections': selections,
-                'package_groups': package_groups,
-                'standalone_selections': standalone,
-                'can_manage_project': can_manage_project(
-                    self.request.user, self.project
-                ),
-            }
-        )
+        from .selection_board import board_context, remembered_view
+        context.update(board_context(self.project, self.request.user, remembered_view(self.request, self.project)))
         return context
 
 
@@ -3066,6 +3234,8 @@ class FinishSelectionCreateView(LoginRequiredMixin, FormView):
     template_name = 'projects/selection_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         return super().dispatch(request, *args, **kwargs)
 
@@ -3089,7 +3259,7 @@ class FinishSelectionCreateView(LoginRequiredMixin, FormView):
     def form_valid(self, form):
         with transaction.atomic():
             Project.objects.select_for_update().get(pk=self.project.pk)
-            current_number = self.project.finish_selections.aggregate(
+            current_number = FinishSelection.all_objects.filter(project=self.project).aggregate(
                 maximum=Max('number')
             )['maximum']
             selection = form.save(commit=False)
@@ -3132,6 +3302,8 @@ class FinishSelectionUpdateView(LoginRequiredMixin, FormView):
     template_name = 'projects/selection_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         self.selection = get_object_or_404(
             FinishSelection,
@@ -3199,6 +3371,8 @@ class FinishSelectionDetailView(LoginRequiredMixin, TemplateView):
     template_name = 'projects/selection_detail.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = selections_project_or_404(request.user, kwargs['pk'])
         self.selection = visible_selection_or_404(
             request.user, self.project, kwargs['selection_pk']
@@ -3216,7 +3390,11 @@ class FinishSelectionDetailView(LoginRequiredMixin, TemplateView):
             {
                 'project': self.project,
                 'selection': self.selection,
-                'selection_options': self.selection.options.all(),
+                **note_context(self.request.user, self.selection),
+                **conversation_context(self.request, self.selection, kwargs.get('selection_message_form')),
+                'deadline_form': DeadlineForm(instance=self.selection),
+                'selection_options': self.selection.options.prefetch_related('gallery_images'),
+                'reference_photos': self.selection.reference_photos.all() if can_manage else self.selection.reference_photos.filter(client_visible=True),
                 'can_manage_project': can_manage,
                 'can_choose': can_choose,
                 'decision_form': SelectionDecisionForm(selection=self.selection),
@@ -3251,11 +3429,28 @@ class FinishSelectionDetailView(LoginRequiredMixin, TemplateView):
         return context
 
 
+class SelectionMessageSendView(FinishSelectionDetailView):
+    http_method_names = ('post',)
+
+    def post(self, request, *args, **kwargs):
+        form = ConversationReplyForm(request.POST, auto_id='selection_message_%s')
+        if not form.is_valid():
+            return self.render_to_response(self.get_context_data(selection_message_form=form), status=400)
+        message, created = save_selection_message(request, self.selection, form)
+        if created:
+            warn_if_notification_failed(request, send_message_notifications(request, message))
+        mark_message_sent(request, form.cleaned_data['submission_id'])
+        messages.success(request, 'Message sent.' if created else 'Your message was already sent.')
+        return redirect(conversation_url(message.thread))
+
+
 class SelectionOptionCreateView(LoginRequiredMixin, FormView):
     form_class = SelectionOptionForm
     template_name = 'projects/selection_option_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         self.selection = get_object_or_404(
             FinishSelection,
@@ -3279,7 +3474,7 @@ class SelectionOptionCreateView(LoginRequiredMixin, FormView):
         return kwargs
 
     def form_valid(self, form):
-        with transaction.atomic():
+        with saved_choice_files(form), transaction.atomic():
             selection = get_object_or_404(
                 FinishSelection.objects.select_for_update(),
                 project=self.project,
@@ -3291,6 +3486,7 @@ class SelectionOptionCreateView(LoginRequiredMixin, FormView):
             option.selection = selection
             option.full_clean()
             option.save()
+            form.save_gallery(option)
             record_activity(
                 organization=self.project.organization,
                 project=self.project,
@@ -3320,6 +3516,8 @@ class SelectionOptionUpdateView(LoginRequiredMixin, FormView):
     template_name = 'projects/selection_option_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         self.selection = get_object_or_404(
             FinishSelection,
@@ -3353,7 +3551,7 @@ class SelectionOptionUpdateView(LoginRequiredMixin, FormView):
 
     def form_valid(self, form):
         editable_fields = tuple(SelectionOptionForm.Meta.fields)
-        with transaction.atomic():
+        with saved_choice_files(form), transaction.atomic():
             selection = get_object_or_404(
                 FinishSelection.objects.select_for_update(),
                 project=self.project,
@@ -3374,8 +3572,10 @@ class SelectionOptionUpdateView(LoginRequiredMixin, FormView):
                     setattr(option, field_name, form.cleaned_data[field_name] or '')
                 else:
                     setattr(option, field_name, form.cleaned_data[field_name])
+            form.track_choice_files(option)
             option.full_clean()
             option.save(update_fields=editable_fields + ('updated_at',))
+            form.save_gallery(option)
             record_activity(
                 organization=self.project.organization,
                 project=self.project,
@@ -3440,35 +3640,38 @@ class SelectionOptionDeleteView(LoginRequiredMixin, View):
 
 
 class FinishSelectionPublishView(LoginRequiredMixin, View):
-    http_method_names = ('post',)
+    http_method_names = ('get', 'post')
+
+    def render_form(self, request, project, selection, form):
+        return render(request, 'projects/selection_publish.html', {
+            'project': project, 'selection': selection, 'form': form,
+            'recipients': document_client_recipients(project),
+        })
+
+    def get(self, request, pk, selection_pk):
+        project = managed_project_or_404(request.user, pk)
+        selection = get_object_or_404(FinishSelection, project=project, pk=selection_pk)
+        if selection.status != FinishSelection.Status.DRAFT:
+            raise PermissionDenied('Only draft selections can be published.')
+        return self.render_form(request, project, selection, SelectionPublishForm())
 
     def post(self, request, pk, selection_pk):
         project = managed_project_or_404(request.user, pk)
-        if not document_client_recipients(project):
-            messages.error(
-                request,
-                'Assign an active client to the project before publishing.',
-            )
-            return redirect(
-                'projects:selection_detail',
-                pk=project.pk,
-                selection_pk=selection_pk,
-            )
+        form = SelectionPublishForm(request.POST)
         with transaction.atomic():
             selection = get_object_or_404(
                 FinishSelection.objects.select_for_update(),
-                project=project,
-                pk=selection_pk,
+                project=project, pk=selection_pk,
             )
             if selection.status != FinishSelection.Status.DRAFT:
                 raise PermissionDenied('Only draft selections can be published.')
+            valid = form.is_valid()
+            if not document_client_recipients(project):
+                form.add_error(None, 'Assign an active client to the project before publishing.')
             if not selection.options.exists():
-                messages.error(request, 'Add at least one option before publishing.')
-                return redirect(
-                    'projects:selection_detail',
-                    pk=project.pk,
-                    selection_pk=selection.pk,
-                )
+                form.add_error(None, 'Add at least one option before publishing.')
+            if not valid or form.errors:
+                return self.render_form(request, project, selection, form)
             selection.status = FinishSelection.Status.OPEN
             selection.opened_by = request.user
             selection.opened_at = timezone.now()
@@ -3476,6 +3679,11 @@ class FinishSelectionPublishView(LoginRequiredMixin, View):
             selection.save(
                 update_fields=('status', 'opened_by', 'opened_at', 'updated_at')
             )
+            note = None
+            if form.cleaned_data['message_to_client']:
+                note = SelectionClientNote.objects.create(
+                    selection=selection, body=form.cleaned_data['message_to_client'], created_by=request.user,
+                )
             record_activity(
                 organization=project.organization,
                 project=project,
@@ -3491,7 +3699,9 @@ class FinishSelectionPublishView(LoginRequiredMixin, View):
                     'option_count': selection.options.count(),
                 },
             )
-        delivery_result = send_selection_review_notification(request, selection)
+        delivery_result = send_selection_review_notification(
+            request, selection, message_to_client=form.cleaned_data['message_to_client'], selection_note=note,
+        )
         warn_if_notification_failed(request, delivery_result)
         messages.success(request, 'The selection was published to the client.')
         return redirect(
@@ -3682,6 +3892,8 @@ class SelectionPackageDetailView(LoginRequiredMixin, TemplateView):
     template_name = 'projects/selection_package_detail.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = selections_project_or_404(request.user, kwargs['pk'])
         self.package = get_object_or_404(
             SelectionPackage, project=self.project, pk=kwargs['package_pk']
@@ -3701,7 +3913,7 @@ class SelectionPackageDetailView(LoginRequiredMixin, TemplateView):
                 'choices': choices,
                 'chosen_count': sum(
                     1 for choice in choices
-                    if choice.status == FinishSelection.Status.SELECTED
+                    if choice.status in (FinishSelection.Status.SELECTED, FinishSelection.Status.IMPORTED)
                 ),
                 'can_manage_project': can_manage_project(
                     self.request.user, self.project
@@ -3716,6 +3928,8 @@ class SelectionPackageUpdateView(LoginRequiredMixin, FormView):
     template_name = 'projects/selection_package_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         self.package = get_object_or_404(
             SelectionPackage, project=self.project, pk=kwargs['package_pk']
@@ -3759,14 +3973,8 @@ class SelectionOptionImageView(LoginRequiredMixin, View):
         option = get_object_or_404(SelectionOption, selection=selection, pk=option_pk)
         if not option.image:
             raise Http404
-        filename = Path(option.image.name).name
-        content_type, _ = mimetypes.guess_type(filename)
-        return FileResponse(
-            option.image.open('rb'),
-            as_attachment=False,
-            filename=filename,
-            content_type=content_type or 'application/octet-stream',
-        )
+        from .image_previews import private_image_response
+        return private_image_response(request, option.image)
 
 
 class SelectionOptionAttachmentView(LoginRequiredMixin, View):
@@ -3777,6 +3985,20 @@ class SelectionOptionAttachmentView(LoginRequiredMixin, View):
         if not option.attachment:
             raise Http404
         filename = Path(option.attachment.name).name
+        from .document_viewer import inline_document_response, preview_type
+
+        if request.GET.get('inline') == '1' and request.GET.get('download') != '1':
+            return inline_document_response(option.attachment)
+        if request.GET.get('download') != '1':
+            kind = preview_type(option.attachment)
+            # Open PDFs as top-level documents. Embedded PDF viewers can remain
+            # blank even when the same authenticated file opens correctly.
+            if kind == 'application/pdf':
+                return inline_document_response(option.attachment)
+            return render(request, 'projects/selection_document_viewer.html', {
+                'project': project, 'selection': selection, 'option': option,
+                'filename': filename, 'preview_type': kind,
+            })
         content_type, _ = mimetypes.guess_type(filename)
         return FileResponse(
             option.attachment.open('rb'),
@@ -3791,6 +4013,8 @@ class SelectionCustomRequestCreateView(LoginRequiredMixin, FormView):
     http_method_names = ('post',)
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = selections_project_or_404(request.user, kwargs['pk'])
         if not is_project_client(request.user, self.project):
             raise PermissionDenied('Only assigned clients can request a custom option.')
@@ -3979,7 +4203,7 @@ class FinishSelectionReminderView(LoginRequiredMixin, View):
                 ),
                 metadata={'selection_id': selection.pk},
             )
-        messages.success(request, 'A reminder was sent to the client.')
+        messages.success(request, 'Reminder processed. Each client receives at most one reminder per day through their enabled channels.' if delivery_result else 'No new reminder: clients may already have been reminded today or have alerts disabled.')
         return redirect(
             'projects:selection_detail', pk=project.pk, selection_pk=selection.pk
         )
@@ -3990,6 +4214,8 @@ class DailyLogListView(LoginRequiredMixin, TemplateView):
     paginate_by = 12
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = daily_logs_project_or_404(request.user, kwargs['pk'])
         return super().dispatch(request, *args, **kwargs)
 
@@ -4019,11 +4245,13 @@ class DailyLogListView(LoginRequiredMixin, TemplateView):
         return context
 
 
-class DailyLogCreateView(LoginRequiredMixin, FormView):
+class DailyLogCreateView(PhotoUploadFormMixin, LoginRequiredMixin, FormView):
     form_class = DailyLogForm
     template_name = 'projects/daily_log_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         return super().dispatch(request, *args, **kwargs)
 
@@ -4033,7 +4261,7 @@ class DailyLogCreateView(LoginRequiredMixin, FormView):
         return context
 
     def form_valid(self, form):
-        with transaction.atomic():
+        with photo_batch() as saved_photos:
             daily_log = form.save(commit=False)
             daily_log.project = self.project
             daily_log.created_by = self.request.user
@@ -4042,6 +4270,7 @@ class DailyLogCreateView(LoginRequiredMixin, FormView):
                 daily_log.published_at = timezone.now()
             daily_log.full_clean()
             daily_log.save()
+            save_update_photos(daily_log, form.cleaned_data.get("images", []), self.request.user, saved_photos)
             record_activity(
                 organization=self.project.organization,
                 project=self.project,
@@ -4076,11 +4305,13 @@ class DailyLogCreateView(LoginRequiredMixin, FormView):
         )
 
 
-class DailyLogUpdateView(LoginRequiredMixin, FormView):
+class DailyLogUpdateView(PhotoUploadFormMixin, LoginRequiredMixin, FormView):
     form_class = DailyLogForm
     template_name = 'projects/daily_log_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         self.daily_log = get_object_or_404(
             DailyLog, project=self.project, pk=kwargs['daily_log_pk']
@@ -4098,7 +4329,7 @@ class DailyLogUpdateView(LoginRequiredMixin, FormView):
         return context
 
     def form_valid(self, form):
-        with transaction.atomic():
+        with photo_batch() as saved_photos:
             daily_log = get_object_or_404(
                 DailyLog.objects.select_for_update(),
                 project=self.project,
@@ -4113,6 +4344,7 @@ class DailyLogUpdateView(LoginRequiredMixin, FormView):
                 daily_log.published_at = timezone.now()
             daily_log.full_clean()
             daily_log.save()
+            save_update_photos(daily_log, form.cleaned_data.get("images", []), self.request.user, saved_photos)
             record_activity(
                 organization=self.project.organization,
                 project=self.project,
@@ -4146,6 +4378,8 @@ class DailyLogDetailView(LoginRequiredMixin, TemplateView):
     template_name = 'projects/daily_log_detail.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = daily_logs_project_or_404(request.user, kwargs['pk'])
         self.daily_log = visible_daily_log_or_404(
             request.user, self.project, kwargs['daily_log_pk']
@@ -4173,6 +4407,8 @@ class DailyLogPhotoCreateView(LoginRequiredMixin, FormView):
     http_method_names = ('post',)
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         self.daily_log = get_object_or_404(
             DailyLog, project=self.project, pk=kwargs['daily_log_pk']
@@ -4224,16 +4460,7 @@ class DailyLogPhotoView(LoginRequiredMixin, View):
         project = daily_logs_project_or_404(request.user, pk)
         daily_log = visible_daily_log_or_404(request.user, project, daily_log_pk)
         photo = get_object_or_404(DailyLogPhoto, daily_log=daily_log, pk=photo_pk)
-        filename = photo.original_filename or Path(photo.image.name).name
-        content_type, _ = mimetypes.guess_type(filename)
-        response = FileResponse(
-            photo.image.open('rb'),
-            as_attachment=False,
-            filename=filename,
-            content_type=content_type or 'application/octet-stream',
-        )
-        response['Cache-Control'] = 'private, no-store'
-        return response
+        return private_image_response(request, photo.image)
 
 
 class DailyLogPhotoDeleteView(LoginRequiredMixin, View):
@@ -4278,6 +4505,8 @@ class ProjectScheduleView(LoginRequiredMixin, TemplateView):
     template_name = 'projects/schedule.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = schedule_project_or_404(request.user, kwargs['pk'])
         return super().dispatch(request, *args, **kwargs)
 
@@ -4319,6 +4548,8 @@ class ScheduleMilestoneCreateView(LoginRequiredMixin, FormView):
     template_name = 'projects/schedule_milestone_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = schedule_project_or_404(request.user, kwargs['pk'])
         if not can_manage_schedule(request.user, self.project):
             raise PermissionDenied(
@@ -4365,6 +4596,8 @@ class ScheduleMilestoneUpdateView(LoginRequiredMixin, FormView):
     template_name = 'projects/schedule_milestone_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = schedule_project_or_404(request.user, kwargs['pk'])
         if not can_manage_schedule(request.user, self.project):
             raise PermissionDenied(
@@ -4475,6 +4708,8 @@ class ProjectCreateView(LoginRequiredMixin, FormView):
         )
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         if not self.get_organizations().exists():
             raise PermissionDenied('You cannot create projects.')
         return super().dispatch(request, *args, **kwargs)
@@ -4507,6 +4742,7 @@ class ProjectCreateView(LoginRequiredMixin, FormView):
                     membership=membership,
                     can_manage=True,
                     can_invite_clients=True,
+                    is_project_manager=membership.role == OrganizationMembership.Role.PROJECT_MANAGER,
                     receives_notifications=True,
                     assigned_by=self.request.user,
                 )
@@ -4526,6 +4762,8 @@ class ProjectUpdateView(LoginRequiredMixin, FormView):
     template_name = 'projects/project_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = managed_project_or_404(request.user, kwargs['pk'])
         return super().dispatch(request, *args, **kwargs)
 
@@ -4567,6 +4805,8 @@ class ProjectPeopleView(LoginRequiredMixin, TemplateView):
     template_name = 'projects/project_people.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = people_project_or_404(request.user, kwargs['pk'])
         return super().dispatch(request, *args, **kwargs)
 
@@ -4587,6 +4827,18 @@ class ProjectPeopleView(LoginRequiredMixin, TemplateView):
                 'project_memberships': self.project.project_memberships.select_related(
                     'user'
                 ),
+                'has_designated_client': self.project.project_memberships.filter(
+                    role=OrganizationMembership.Role.CLIENT,
+                    client_access_type=ProjectMembership.ClientAccessType.PRIMARY,
+                    is_active=True,
+                ).exists()
+                or self.project.invitations.filter(
+                    role=OrganizationMembership.Role.CLIENT,
+                    client_access_type=ProjectMembership.ClientAccessType.PRIMARY,
+                    accepted_at__isnull=True,
+                    revoked_at__isnull=True,
+                    expires_at__gt=timezone.now(),
+                ).exists(),
                 'invitations': self.project.invitations.select_related(
                     'invited_by', 'accepted_by'
                 )[:50],
@@ -4605,10 +4857,22 @@ class ProjectInternalAccessUpdateView(LoginRequiredMixin, View):
             messages.error(request, 'Choose a valid internal user and permissions.')
             return redirect('projects:people', pk=project.pk)
         membership = form.cleaned_data['membership']
+        existing_access = ProjectInternalAccess.objects.filter(
+            project=project,
+            membership=membership,
+        ).first()
+        was_project_manager = bool(
+            existing_access
+            and existing_access.is_active
+            and existing_access.is_project_manager
+        )
         defaults = {
+            'is_project_manager': form.cleaned_data['is_project_manager'],
             'can_manage': form.cleaned_data['can_manage'],
             'can_invite_clients': form.cleaned_data['can_invite_clients'],
-            'receives_notifications': form.cleaned_data['receives_notifications'],
+            'receives_notifications': (
+                existing_access.receives_notifications if existing_access else True
+            ),
             'is_active': True,
             'assigned_by': request.user,
         }
@@ -4635,11 +4899,15 @@ class ProjectInternalAccessUpdateView(LoginRequiredMixin, View):
                 ),
                 metadata={
                     'membership_id': membership.pk,
+                    'is_project_manager': access.is_project_manager,
                     'can_manage': access.can_manage,
                     'can_invite_clients': access.can_invite_clients,
                     'receives_notifications': access.receives_notifications,
                 },
             )
+        if access.is_project_manager and not was_project_manager:
+            delivery_result = send_project_assignment_notification(request, access)
+            warn_if_notification_failed(request, delivery_result)
         messages.success(request, f'Project access updated for {membership.user.email}.')
         return redirect('projects:people', pk=project.pk)
 
@@ -4685,6 +4953,8 @@ class ClientInviteView(LoginRequiredMixin, FormView):
     template_name = 'projects/invite_client.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.project = people_project_or_404(request.user, kwargs['pk'])
         return super().dispatch(request, *args, **kwargs)
 
@@ -4697,6 +4967,12 @@ class ClientInviteView(LoginRequiredMixin, FormView):
         context = super().get_context_data(**kwargs)
         context['project'] = self.project
         return context
+
+    def get_initial(self):
+        initial = super().get_initial()
+        if self.request.GET.get('access') == ProjectMembership.ClientAccessType.SIGNER:
+            initial['client_access_type'] = ProjectMembership.ClientAccessType.SIGNER
+        return initial
 
     def form_valid(self, form):
         with transaction.atomic():
@@ -4737,6 +5013,20 @@ class ProjectInvitationResendView(LoginRequiredMixin, View):
         if old_invitation.accepted_at:
             messages.error(request, 'Accepted invitations cannot be resent.')
             return redirect('projects:people', pk=project.pk)
+        if (
+            old_invitation.client_access_type
+            == ProjectMembership.ClientAccessType.PRIMARY
+            and project.project_memberships.filter(
+            role=OrganizationMembership.Role.CLIENT,
+            client_access_type=ProjectMembership.ClientAccessType.PRIMARY,
+            is_active=True,
+            ).exists()
+        ):
+            messages.error(
+                request,
+                'This project already has a designated client account holder.',
+            )
+            return redirect('projects:people', pk=project.pk)
         with transaction.atomic():
             old_invitation.revoked_at = timezone.now()
             old_invitation.save(update_fields=('revoked_at',))
@@ -4744,6 +5034,7 @@ class ProjectInvitationResendView(LoginRequiredMixin, View):
                 project=project,
                 email=old_invitation.email,
                 role=old_invitation.role,
+                client_access_type=old_invitation.client_access_type,
                 invited_by=request.user,
             )
             record_activity(
@@ -4810,6 +5101,23 @@ class ProjectMemberAccessView(LoginRequiredMixin, View):
             if membership.is_active == active:
                 messages.info(request, f'Project access is already {state}.')
                 return redirect('projects:people', pk=project.pk)
+            if (
+                active
+                and membership.role == OrganizationMembership.Role.CLIENT
+                and membership.client_access_type
+                == ProjectMembership.ClientAccessType.PRIMARY
+                and ProjectMembership.objects.select_for_update().filter(
+                    project=project,
+                    role=OrganizationMembership.Role.CLIENT,
+                    client_access_type=ProjectMembership.ClientAccessType.PRIMARY,
+                    is_active=True,
+                ).exclude(pk=membership.pk).exists()
+            ):
+                messages.error(
+                    request,
+                    'Revoke the current designated client before restoring this account.',
+                )
+                return redirect('projects:people', pk=project.pk)
             membership.is_active = active
             membership.save(update_fields=('is_active',))
             event_type = (
@@ -4841,10 +5149,185 @@ class CompanyListView(LoginRequiredMixin, TemplateView):
         return context
 
 
+class NotificationListView(LoginRequiredMixin, TemplateView):
+    template_name = 'projects/notification_list.html'
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context['notifications'] = visible_notifications(self.request.user).select_related(
+            'project', 'staff_thread'
+        )[:100]
+        context['projects'] = projects_for_user(self.request.user).order_by('name')
+        return context
+
+
+class NotificationMarkReadView(LoginRequiredMixin, View):
+    http_method_names = ('post',)
+
+    def post(self, request, notification_pk):
+        notification = get_object_or_404(
+            visible_notifications(request.user),
+            pk=notification_pk,
+            user=request.user,
+        )
+        if notification.read_at is None:
+            notification.read_at = timezone.now()
+            notification.save(update_fields=('read_at',))
+        target = notification.url_path
+        if not target or not target.startswith('/') or target.startswith('//'):
+            target = reverse('projects:notification_list')
+        return redirect(target)
+
+
+class NotificationMarkAllReadView(LoginRequiredMixin, View):
+    http_method_names = ('post',)
+
+    def post(self, request):
+        visible_notifications(request.user).filter(read_at__isnull=True).update(
+            read_at=timezone.now()
+        )
+        return redirect('projects:notification_list')
+
+
+class ProjectNotificationSettingsView(LoginRequiredMixin, TemplateView):
+    template_name = 'projects/notification_settings.html'
+
+    def event_choices(self):
+        user, project = self.request.user, self.project
+        allowed = {
+            NotificationPreference.Event.MESSAGES: can_use_project_messaging(user, project),
+            NotificationPreference.Event.DAILY_LOGS: can_use_daily_logs(user, project),
+            NotificationPreference.Event.DOCUMENTS: can_use_project_documents(user, project),
+            NotificationPreference.Event.ESTIMATES: can_use_estimates(user, project),
+            NotificationPreference.Event.CHANGE_ORDERS: can_use_change_orders(user, project),
+            NotificationPreference.Event.SELECTIONS: can_use_selections(user, project),
+            NotificationPreference.Event.PUNCH_LIST: can_use_project_messaging(user, project),
+            NotificationPreference.Event.SCHEDULE: can_use_schedule(user, project),
+            NotificationPreference.Event.INVOICES: can_use_invoices(user, project),
+            NotificationPreference.Event.PROJECT_ASSIGNMENTS: bool(
+                user.is_superuser or internal_organizations_for_user(user).filter(pk=project.organization_id).exists()
+            ),
+        }
+        return [(value, label) for value, label in NotificationPreference.Event.choices if allowed[value]]
+
+    def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
+        self.project = get_object_or_404(
+            projects_for_user(request.user).select_related('organization'),
+            pk=kwargs['pk'],
+        )
+        return super().dispatch(request, *args, **kwargs)
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        existing = {
+            preference.event_type: preference
+            for preference in NotificationPreference.objects.filter(
+                user=self.request.user,
+                project=self.project,
+            )
+        }
+        context['project'] = self.project
+        context['preference_rows'] = [
+            {
+                'value': value,
+                'label': label,
+                'email_enabled': existing.get(value).email_enabled if value in existing else True,
+                'in_app_enabled': existing.get(value).in_app_enabled if value in existing else True,
+            }
+            for value, label in self.event_choices()
+        ]
+        return context
+
+    def post(self, request, *args, **kwargs):
+        for value, _label in self.event_choices():
+            NotificationPreference.objects.update_or_create(
+                user=request.user,
+                project=self.project,
+                event_type=value,
+                defaults={
+                    'email_enabled': request.POST.get(f'{value}_email') == 'on',
+                    'in_app_enabled': request.POST.get(f'{value}_in_app') == 'on',
+                },
+            )
+        messages.success(request, 'Notification preferences were saved.')
+        return redirect('projects:notification_settings', pk=self.project.pk)
+
+
+class OrganizationDisclosureListView(LoginRequiredMixin, TemplateView):
+    template_name = 'projects/disclosure_list.html'
+
+    def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
+        self.organization = get_object_or_404(Organization, slug=kwargs['slug'])
+        if not can_manage_organization(request.user, self.organization):
+            raise PermissionDenied('You cannot manage disclosures for this company.')
+        return super().dispatch(request, *args, **kwargs)
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context.update(
+            {
+                'organization': self.organization,
+                'disclosures': self.organization.disclosures.all(),
+                'form': kwargs.get('form') or OrganizationDisclosureForm(),
+            }
+        )
+        return context
+
+    def post(self, request, *args, **kwargs):
+        form = OrganizationDisclosureForm(request.POST)
+        if not form.is_valid():
+            return self.render_to_response(self.get_context_data(form=form))
+        disclosure = form.save(commit=False)
+        disclosure.organization = self.organization
+        disclosure.full_clean()
+        disclosure.save()
+        messages.success(request, 'Disclosure added.')
+        return redirect('projects:disclosure_list', slug=self.organization.slug)
+
+
+class OrganizationDisclosureUpdateView(LoginRequiredMixin, FormView):
+    form_class = OrganizationDisclosureForm
+    template_name = 'projects/disclosure_form.html'
+
+    def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
+        self.organization = get_object_or_404(Organization, slug=kwargs['slug'])
+        if not can_manage_organization(request.user, self.organization):
+            raise PermissionDenied('You cannot manage disclosures for this company.')
+        self.disclosure = get_object_or_404(
+            OrganizationDisclosure,
+            pk=kwargs['disclosure_pk'],
+            organization=self.organization,
+        )
+        return super().dispatch(request, *args, **kwargs)
+
+    def get_form_kwargs(self):
+        kwargs = super().get_form_kwargs()
+        kwargs['instance'] = self.disclosure
+        return kwargs
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context.update({'organization': self.organization, 'disclosure': self.disclosure})
+        return context
+
+    def form_valid(self, form):
+        form.save()
+        messages.success(self.request, 'Disclosure updated.')
+        return redirect('projects:disclosure_list', slug=self.organization.slug)
+
+
 class CompanyTeamView(LoginRequiredMixin, TemplateView):
     template_name = 'projects/company_team.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.organization = internal_organization_or_404(
             request.user, kwargs['slug']
         )
@@ -4861,7 +5344,16 @@ class CompanyTeamView(LoginRequiredMixin, TemplateView):
                 'team_memberships': self.organization.memberships.filter(
                     role__in=OrganizationMembership.INTERNAL_ROLES
                 ).select_related('user'),
-                'team_invitations': self.organization.team_invitations.select_related(
+                'team_invitations': self.organization.team_invitations.annotate(
+                    has_newer_invitation=Exists(OrganizationInvitation.objects.filter(
+                        organization=self.organization, email__iexact=OuterRef('email'),
+                        pk__gt=OuterRef('pk'),
+                    )),
+                    has_active_member=Exists(self.organization.memberships.filter(
+                        user__email__iexact=OuterRef('email'), is_active=True,
+                        role__in=OrganizationMembership.INTERNAL_ROLES,
+                    )),
+                ).select_related(
                     'invited_by', 'accepted_by'
                 )[:50],
                 'team_role_choices': TeamMembershipForm.base_fields[
@@ -4872,6 +5364,11 @@ class CompanyTeamView(LoginRequiredMixin, TemplateView):
                 ).select_related('actor')[:20],
             }
         )
+        for membership in context['team_memberships']:
+            membership.access_form = TeamMembershipForm(instance=membership, auto_id=f'member_{membership.pk}_%s')
+        from projects.access import accounting_organizations_for_user
+        context['can_view_accounting_setup'] = accounting_organizations_for_user(
+            self.request.user).filter(pk=self.organization.pk).exists()
         return context
 
 
@@ -4879,7 +5376,16 @@ class TeamInviteView(LoginRequiredMixin, FormView):
     form_class = TeamInvitationForm
     template_name = 'projects/invite_team_member.html'
 
+    def get_initial(self):
+        initial = super().get_initial()
+        if self.request.GET.get('purpose') == 'accounting':
+            initial.update(role='accountant', accounting_view=True, accounting_edit=True,
+                           project_budget_view=False)
+        return initial
+
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.organization = managed_organization_or_404(
             request.user, kwargs['slug']
         )
@@ -4897,9 +5403,20 @@ class TeamInviteView(LoginRequiredMixin, FormView):
 
     def form_valid(self, form):
         with transaction.atomic():
-            if form.expired_invitation:
-                form.expired_invitation.revoked_at = timezone.now()
-                form.expired_invitation.save(update_fields=('revoked_at',))
+            # Serialize creation and resend, then recheck validation under the lock.
+            Organization.objects.select_for_update().get(pk=self.organization.pk)
+            try:
+                form.clean_email()
+            except ValidationError as error:
+                form.add_error('email', error)
+                return self.form_invalid(form)
+            pending = self.organization.team_invitations.filter(
+                email__iexact=form.cleaned_data['email'],
+                accepted_at__isnull=True, revoked_at__isnull=True,
+            ).first()
+            if pending:
+                pending.revoked_at = timezone.now()
+                pending.save(update_fields=('revoked_at',))
             invitation = form.save(commit=False)
             invitation.organization = self.organization
             invitation.invited_by = self.request.user
@@ -4929,6 +5446,8 @@ class CompanyTaxSettingsView(LoginRequiredMixin, FormView):
     template_name = 'projects/company_tax_settings.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.organization = managed_organization_or_404(request.user, kwargs['slug'])
         return super().dispatch(request, *args, **kwargs)
 
@@ -4955,6 +5474,8 @@ class CostCodeListView(LoginRequiredMixin, TemplateView):
     template_name = 'projects/cost_code_list.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.organization = internal_organization_or_404(request.user, kwargs['slug'])
         return super().dispatch(request, *args, **kwargs)
 
@@ -4977,6 +5498,8 @@ class CostCodeCreateView(LoginRequiredMixin, FormView):
     template_name = 'projects/cost_code_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.organization = managed_organization_or_404(request.user, kwargs['slug'])
         return super().dispatch(request, *args, **kwargs)
 
@@ -5004,6 +5527,8 @@ class CostCodeUpdateView(LoginRequiredMixin, FormView):
     template_name = 'projects/cost_code_form.html'
 
     def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
         self.organization = managed_organization_or_404(request.user, kwargs['slug'])
         self.cost_code = get_object_or_404(
             CostCode,
@@ -5034,21 +5559,43 @@ class TeamInvitationResendView(LoginRequiredMixin, View):
 
     def post(self, request, slug, invitation_pk):
         organization = managed_organization_or_404(request.user, slug)
-        old_invitation = get_object_or_404(
-            OrganizationInvitation,
-            pk=invitation_pk,
-            organization=organization,
-        )
-        if old_invitation.accepted_at:
-            messages.error(request, 'Accepted invitations cannot be resent.')
-            return redirect('projects:company_team', slug=organization.slug)
         with transaction.atomic():
-            old_invitation.revoked_at = timezone.now()
-            old_invitation.save(update_fields=('revoked_at',))
+            Organization.objects.select_for_update().get(pk=organization.pk)
+            old_invitation = get_object_or_404(
+                OrganizationInvitation.objects.select_for_update(),
+                pk=invitation_pk, organization=organization,
+            )
+            if old_invitation.accepted_at:
+                messages.info(request, 'This invitation has already been accepted.')
+                return redirect('projects:company_team', slug=organization.slug)
+            if organization.memberships.filter(
+                user__email__iexact=old_invitation.email, is_active=True,
+                role__in=OrganizationMembership.INTERNAL_ROLES,
+            ).exists():
+                messages.info(request, 'This person is already an active team member.')
+                return redirect('projects:company_team', slug=organization.slug)
+            if organization.team_invitations.filter(
+                email__iexact=old_invitation.email, pk__gt=old_invitation.pk,
+            ).exists():
+                messages.info(
+                    request,
+                    'A newer invitation already exists for this email. '
+                    'Use the latest invitation row; no additional email was sent.',
+                )
+                return redirect('projects:company_team', slug=organization.slug)
+            if not old_invitation.revoked_at:
+                old_invitation.revoked_at = timezone.now()
+                old_invitation.save(update_fields=('revoked_at',))
             invitation = OrganizationInvitation.objects.create(
                 organization=organization,
                 email=old_invitation.email,
                 role=old_invitation.role,
+                mfa_required=old_invitation.mfa_required,
+                accounting_view=old_invitation.accounting_view,
+                accounting_edit=old_invitation.accounting_edit,
+                desktop_manage=old_invitation.desktop_manage,
+                desktop_check=old_invitation.desktop_check,
+                project_budget_view=old_invitation.project_budget_view,
                 invited_by=request.user,
             )
             record_activity(
@@ -5071,10 +5618,12 @@ class TeamInvitationResendView(LoginRequiredMixin, View):
 class TeamInvitationRevokeView(LoginRequiredMixin, View):
     http_method_names = ('post',)
 
+    @transaction.atomic
     def post(self, request, slug, invitation_pk):
         organization = managed_organization_or_404(request.user, slug)
+        Organization.objects.select_for_update().get(pk=organization.pk)
         invitation = get_object_or_404(
-            OrganizationInvitation,
+            OrganizationInvitation.objects.select_for_update(),
             pk=invitation_pk,
             organization=organization,
         )
@@ -5096,11 +5645,42 @@ class TeamInvitationRevokeView(LoginRequiredMixin, View):
         return redirect('projects:company_team', slug=organization.slug)
 
 
+class OwnMFARequirementUpdateView(LoginRequiredMixin, View):
+    http_method_names = ('post',)
+
+    @transaction.atomic
+    def post(self, request, slug):
+        from .forms import MFARequirementForm
+        organization = managed_organization_or_404(request.user, slug)
+        Organization.objects.select_for_update().get(pk=organization.pk)
+        if not can_manage_organization(request.user, organization):
+            raise PermissionDenied('Only company administrators can manage this requirement.')
+        get_user_model().objects.select_for_update().get(pk=request.user.pk)
+        membership = get_object_or_404(OrganizationMembership, organization=organization,
+            user=request.user, is_active=True, role__in=OrganizationMembership.INTERNAL_ROLES)
+        form = MFARequirementForm(request.POST)
+        if form.is_valid():
+            before = membership.mfa_required
+            membership.mfa_required = form.cleaned_data['mfa_required']
+            membership.save(update_fields=['mfa_required'])
+            if before != membership.mfa_required:
+                record_activity(organization=organization, actor=request.user,
+                    event_type=ActivityEvent.Type.TEAM_ACCESS_CHANGED,
+                    summary=f'{request.user.email} changed their two-step verification requirement.',
+                    metadata={'before': {'mfa_required': before}, 'after': {'mfa_required': membership.mfa_required}})
+            messages.success(request, 'Two-step verification requirement saved. Existing authenticator settings are unchanged.')
+        return redirect('projects:company_team', slug=slug)
+
+
 class TeamMembershipUpdateView(LoginRequiredMixin, View):
     http_method_names = ('post',)
 
+    @transaction.atomic
     def post(self, request, slug, membership_pk):
         organization = managed_organization_or_404(request.user, slug)
+        Organization.objects.select_for_update().get(pk=organization.pk)
+        if not can_manage_organization(request.user, organization):
+            raise PermissionDenied('Only company administrators can manage the team.')
         membership = get_object_or_404(
             OrganizationMembership.objects.select_related('user'),
             pk=membership_pk,
@@ -5111,11 +5691,15 @@ class TeamMembershipUpdateView(LoginRequiredMixin, View):
             messages.error(request, 'You cannot change your own role or access.')
             return redirect('projects:company_team', slug=organization.slug)
 
+        get_user_model().objects.select_for_update().get(pk=membership.user_id)
         old_role = membership.role
         old_active = membership.is_active
+        old_features = {name: membership.feature_allowed(name) for name in
+                        ('accounting_view', 'accounting_edit', 'project_budget_view', 'desktop_manage', 'desktop_check', 'mfa_required')}
         form = TeamMembershipForm(request.POST, instance=membership)
         if not form.is_valid():
-            messages.error(request, 'Choose a valid team role and access status.')
+            messages.error(request, 'Changes were not saved. ' + ' '.join(
+                str(error) for errors in form.errors.values() for error in errors))
             return redirect('projects:company_team', slug=organization.slug)
 
         new_role = form.cleaned_data['role']
@@ -5133,6 +5717,14 @@ class TeamMembershipUpdateView(LoginRequiredMixin, View):
                 return redirect('projects:company_team', slug=organization.slug)
 
         membership = form.save()
+        new_features = {name: membership.feature_allowed(name) for name in old_features}
+        if old_features != new_features:
+            record_activity(
+                organization=organization, actor=request.user,
+                event_type=ActivityEvent.Type.TEAM_ACCESS_CHANGED,
+                summary=f'{request.user.email} updated feature permissions for {membership.user.email}.',
+                metadata={'email': membership.user.email, 'before': old_features, 'after': new_features},
+            )
         if old_role != membership.role:
             record_activity(
                 organization=organization,
@@ -5300,6 +5892,9 @@ class TeamInvitationAcceptView(View):
                 request, invitation, error=error, status=409
             )
         messages.success(request, f'You joined {organization.name}.')
+        from projects.access import accounting_organizations_for_user
+        if accounting_organizations_for_user(request.user).filter(pk=organization.pk).exists():
+            return redirect(reverse('integrations:quickbooks_setup') + '?' + urlencode({'organization': organization.slug}))
         return redirect('projects:company_team', slug=organization.slug)
 
     def get(self, request, token):
@@ -5361,4 +5956,7 @@ class TeamInvitationAcceptView(View):
         organization = accept_organization_invitation(invitation, user)
         login(request, user, backend='django.contrib.auth.backends.ModelBackend')
         messages.success(request, f'Welcome to {organization.name}.')
+        from projects.access import accounting_organizations_for_user
+        if accounting_organizations_for_user(user).filter(pk=organization.pk).exists():
+            return redirect(reverse('integrations:quickbooks_setup') + '?' + urlencode({'organization': organization.slug}))
         return redirect('projects:company_team', slug=organization.slug)

@@ -1,8 +1,13 @@
+from datetime import timedelta
+from unittest.mock import patch
+
 from django.contrib.auth import get_user_model
 from django.core import mail
 from django.test import TestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
 
+from projects.forms import TeamInvitationForm
 from projects.models import (
     ActivityEvent,
     Organization,
@@ -199,3 +204,115 @@ class TeamInvitationTests(TestCase):
         )
         replacement.refresh_from_db()
         self.assertIsNotNone(replacement.revoked_at)
+
+    def test_repeated_resend_of_same_row_preserves_the_pending_link(self):
+        invitation = self.create_invitation()
+        self.client.force_login(self.admin_user)
+        url = reverse('projects:resend_team_invitation',
+                      args=(self.organization.slug, invitation.pk))
+        self.client.post(url)
+        replacement = OrganizationInvitation.objects.get(revoked_at__isnull=True)
+        response = self.client.post(url, follow=True)
+        self.assertContains(response, 'A newer invitation already exists')
+        self.assertEqual(OrganizationInvitation.objects.count(), 2)
+        self.assertEqual(len(mail.outbox), 1)
+        replacement.refresh_from_db()
+        self.assertTrue(replacement.is_valid)
+        self.assertEqual(ActivityEvent.objects.filter(
+            event_type=ActivityEvent.Type.TEAM_INVITE_RESENT).count(), 1)
+        self.assertContains(response, 'History — newer invitation exists')
+        self.assertNotContains(response, f'action="{url}"')
+        self.assertContains(response, reverse('projects:resend_team_invitation',
+                            args=(self.organization.slug, replacement.pk)))
+
+    def test_revoked_history_cannot_replace_newer_invitation_permissions(self):
+        old = self.create_invitation('PERSON@EXAMPLE.COM')
+        old.role = OrganizationMembership.Role.ADMIN
+        old.revoked_at = timezone.now()
+        old.save()
+        current = self.create_invitation('person@example.com')
+        self.client.force_login(self.admin_user)
+        response = self.client.post(reverse('projects:resend_team_invitation',
+                                    args=(self.organization.slug, old.pk)), follow=True)
+        self.assertContains(response, 'A newer invitation already exists')
+        current.refresh_from_db()
+        self.assertTrue(current.is_valid)
+        self.assertEqual(current.role, OrganizationMembership.Role.STAFF)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_latest_revoked_invitation_can_be_reissued_once(self):
+        old = self.create_invitation()
+        old.revoked_at = timezone.now() - timedelta(days=1)
+        old.save()
+        original_revoked_at = old.revoked_at
+        self.client.force_login(self.admin_user)
+        page = self.client.get(reverse('projects:company_team', args=(self.organization.slug,)))
+        self.assertContains(page, 'Send new invitation')
+        url = reverse('projects:resend_team_invitation', args=(self.organization.slug, old.pk))
+        self.client.post(url)
+        self.client.post(url)
+        old.refresh_from_db()
+        self.assertEqual(old.revoked_at, original_revoked_at)
+        self.assertEqual(OrganizationInvitation.objects.filter(revoked_at__isnull=True).count(), 1)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_active_member_cannot_get_another_invitation_from_history(self):
+        old = self.create_invitation(self.staff_user.email)
+        old.revoked_at = timezone.now()
+        old.save()
+        self.client.force_login(self.admin_user)
+        response = self.client.post(reverse('projects:resend_team_invitation',
+                                    args=(self.organization.slug, old.pk)), follow=True)
+        self.assertContains(response, 'already an active team member')
+        self.assertContains(response, 'Already a team member')
+        self.assertEqual(OrganizationInvitation.objects.count(), 1)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_resend_still_requires_admin_and_matching_organization(self):
+        invitation = self.create_invitation()
+        url = reverse('projects:resend_team_invitation',
+                      args=(self.organization.slug, invitation.pk))
+        self.client.force_login(self.staff_user)
+        self.assertEqual(self.client.post(url).status_code, 403)
+        other = Organization.objects.create(name='Other', slug='other')
+        foreign = OrganizationInvitation.objects.create(
+            organization=other, email='other-invite@example.com', role='staff',
+            invited_by=self.admin_user)
+        self.client.force_login(self.admin_user)
+        self.assertEqual(self.client.post(reverse('projects:resend_team_invitation',
+                         args=(self.organization.slug, foreign.pk))).status_code, 404)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_create_rechecks_pending_invite_after_form_validation(self):
+        original = TeamInvitationForm.clean_email
+        calls = 0
+
+        def simulate_other_request(form):
+            nonlocal calls
+            email = original(form)
+            calls += 1
+            if calls == 1:
+                self.create_invitation(email)
+            return email
+
+        self.client.force_login(self.admin_user)
+        with patch.object(TeamInvitationForm, 'clean_email', simulate_other_request):
+            response = self.client.post(self.invite_url(),
+                                        {'email': 'newstaff@example.com', 'role': 'staff'})
+        self.assertContains(response, 'A pending team invitation already exists')
+        self.assertEqual(OrganizationInvitation.objects.count(), 1)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_email_failure_leaves_one_replacement_that_can_be_retried(self):
+        old = self.create_invitation()
+        self.client.force_login(self.admin_user)
+        with patch('projects.views.send_team_invitation', return_value=None):
+            response = self.client.post(reverse('projects:resend_team_invitation',
+                                        args=(self.organization.slug, old.pk)), follow=True)
+        self.assertContains(response, 'email could not be sent')
+        replacement = OrganizationInvitation.objects.get(revoked_at__isnull=True)
+        self.assertTrue(replacement.is_valid)
+        self.client.post(reverse('projects:resend_team_invitation',
+                         args=(self.organization.slug, replacement.pk)))
+        self.assertEqual(OrganizationInvitation.objects.filter(revoked_at__isnull=True).count(), 1)
+        self.assertEqual(len(mail.outbox), 1)

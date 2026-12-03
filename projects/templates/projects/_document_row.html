@@ -1,0 +1,14 @@
+<a class="document-row" href="{% url 'projects:document_detail' project.pk document.pk %}">
+        <div class="document-row__icon"><i class="bi bi-file-earmark-text" aria-hidden="true"></i></div>
+        <div class="document-row__body">
+            <h2>{{ document.title }}</h2>
+            <p>{{ document.get_category_display }}{% if document.current_version %} · Version {{ document.current_version.version_number }} · {{ document.current_version.original_filename }}{% endif %}</p>
+            {% if document.description %}<p class="document-row__description">{{ document.description|truncatechars:125 }}</p>{% endif %}
+        </div>
+        <div class="document-row__meta">
+            {% if can_manage_project %}<span>{% if document.client_visible %}Client visible{% else %}Internal only{% endif %}</span>{% endif %}
+            <span class="status-pill {{ document.approval_status_class }}">{{ document.approval_status }}</span>
+            {% if document.current_version %}<time datetime="{{ document.current_version.created_at|date:'c' }}">Updated {{ document.current_version.created_at|date:"M j, Y" }}</time>{% endif %}
+            <i class="bi bi-chevron-right" aria-hidden="true"></i>
+        </div>
+    </a>

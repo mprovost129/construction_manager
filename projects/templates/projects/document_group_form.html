@@ -1,0 +1,12 @@
+{% extends 'base.html' %}
+{% block title %}Document groups | {{ project.name }}{% endblock %}
+{% block content %}
+<nav class="breadcrumb-nav" aria-label="Breadcrumb"><a href="{% url 'projects:detail' project.pk %}">{{ project.name }}</a><i class="bi bi-chevron-right"></i><a href="{% url 'projects:document_list' project.pk %}">Documents</a><i class="bi bi-chevron-right"></i><span>Groups</span></nav>
+<section class="page-heading"><div><p class="eyebrow">Related project files</p><h1>{% if group %}Edit document group{% else %}Manage document groups{% endif %}</h1><p class="text-secondary">Keep related documents in one box. Each file keeps its own versions, visibility, and approval history.</p></div></section>
+{% if groups %}<section class="form-card mb-4"><h2>Existing groups</h2><div class="d-flex flex-wrap gap-2">{% for item in groups %}<a class="btn btn-sm btn-outline-secondary" href="{% url 'projects:document_group_edit' project.pk item.pk %}">{{ item.name }}</a>{% endfor %}{% if group %}<a class="btn btn-sm btn-primary" href="{% url 'projects:document_group_create' project.pk %}">New group</a>{% endif %}</div></section>{% endif %}
+<section class="form-card"><h2>{% if group %}{{ group.name }}{% else %}Create a group{% endif %}</h2>
+<form method="post" class="stacked-form">{% csrf_token %}{{ form.non_field_errors }}
+{% for field in form %}{% if field.is_hidden %}{{ field }}{{ field.errors }}{% else %}<div class="form-field"><label for="{{ field.id_for_label }}">{{ field.label }}</label>{% if field.help_text %}<p class="text-secondary">{{ field.help_text }}</p>{% endif %}{{ field }}{{ field.errors }}</div>{% endif %}{% endfor %}
+<div class="form-actions"><a class="btn btn-outline-secondary" href="{% url 'projects:document_list' project.pk %}">Cancel</a><button type="submit" class="btn btn-primary">Save group</button></div>
+</form></section>
+{% endblock %}
