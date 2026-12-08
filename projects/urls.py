@@ -1,6 +1,7 @@
 from .document_groups import DocumentGroupManageView
 from .document_preview import ProjectDocumentPreviewView
 from django.urls import path
+from .message_attachments import attachment_view
 
 from . import (
     client_preview,
@@ -17,6 +18,8 @@ from . import (
 app_name = 'projects'
 
 urlpatterns = [
+    path('projects/<int:pk>/message-attachments/<int:attachment_pk>/', attachment_view, name='message_attachment'),
+    path('staff/message-attachments/<int:attachment_pk>/', attachment_view, name='staff_message_attachment'),
     path('projects/<int:pk>/selections/<int:selection_pk>/messages/', views.SelectionMessageSendView.as_view(), name='selection_message_send'),
     path('projects/<int:pk>/messages/<int:thread_pk>/receipts/', message_receipts.project_receipts, name='message_receipts'),
     path('staff/messages/<int:thread_pk>/receipts/', message_receipts.staff_receipts, name='staff_message_receipts'),

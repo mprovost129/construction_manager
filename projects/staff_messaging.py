@@ -8,7 +8,7 @@ from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError
 from django.db.models import Exists, OuterRef, Q
 from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
@@ -20,6 +20,7 @@ from core.models import OperationalEvent
 from core.operations import record_operational_event
 
 from .access import internal_organizations_for_user
+from .message_attachments import MessageUploadError, UPLOAD_ERROR, attachment_summary, message_upload_transaction, save_message_attachments
 from .message_receipts import prepare_messages
 from .message_content import MessageFormMixin, mark_message_sent, message_email
 from .models import (
@@ -54,7 +55,7 @@ def scoped_object(queryset, value):
 class ContextForm(forms.Form):
     organization = forms.ModelChoiceField(queryset=None, label='Company')
     project = forms.ModelChoiceField(queryset=None, required=False,
-        empty_label='General conversation — no project')
+        empty_label='General conversation â€” no project')
 
     def __init__(self, *args, user, **kwargs):
         super().__init__(*args, **kwargs)
@@ -150,12 +151,12 @@ def process_email_queue(*, limit=50):
         if not StaffMessageDelivery.objects.filter(pk=delivery_id, email_status='pending').update(
                 email_status='sending', attempted_at=timezone.now()):
             continue
-        context = thread.project.name if thread.project_id else f'{thread.organization.name} — General'
-        subject = ' '.join(f'Heritage staff message — {thread.subject}'.splitlines())
+        context = thread.project.name if thread.project_id else f'{thread.organization.name} â€” General'
+        subject = ' '.join(f'Heritage staff message â€” {thread.subject}'.splitlines())
         url = settings.SITE_BASE_URL.rstrip('/') + reverse('projects:staff_message_thread', args=[thread.pk])
         result = send_notification_email(subject=subject,
             message=(f'{message.author.get_full_name() or message.author.email} wrote in {context}:\n'
-                     f'{thread.subject}\n\n{message.body}\n\nOpen the conversation to respond:\n{url}\n\n'
+                     f'{thread.subject}\n\n{message.body}{attachment_summary(message)}\n\nOpen the conversation to respond:\n{url}\n\n'
                      'This is an internal staff conversation. Reply in Heritage 360; replying to this email does not post to the conversation.'),
             recipient_list=[user.email],
             html_message=message_email(message, heading=f'{message.author.get_full_name() or message.author.email} - {context}: {thread.subject}', url=url, audience='Staff only. Reply in Heritage 360; email replies do not post to the conversation.'))
@@ -219,7 +220,7 @@ def compose(request):
             raise PermissionDenied('The project does not belong to this company.')
     else:
         organization = scoped_object(internal_organizations_for_user(request.user), request.GET.get('organization'))
-    form = ComposeForm(request.POST if request.method == 'POST' else None,
+    form = ComposeForm(request.POST if request.method == 'POST' else None, request.FILES or None,
                        user=request.user, organization=organization, project=project)
     if request.method == 'POST' and form.is_valid():
         existing = StaffMessage.objects.filter(author=request.user, submission_id=form.cleaned_data['submission_id']).first()
@@ -228,15 +229,19 @@ def compose(request):
             mark_message_sent(request, form.cleaned_data['submission_id'])
             return redirect('projects:staff_message_thread', thread_pk=existing.thread_id)
         try:
-            with transaction.atomic():
+            with message_upload_transaction() as stored_files:
                 thread = StaffThread.objects.create(organization=organization, project=project,
                     subject=form.cleaned_data['subject'], created_by=request.user)
                 StaffParticipant.objects.bulk_create([StaffParticipant(thread=thread, user=user)
                     for user in [request.user, *form.cleaned_data['recipients']]])
                 message = StaffMessage.objects.create(thread=thread, author=request.user,
                     body=form.cleaned_data['body'], body_html=form.cleaned_data['body_html'], submission_id=form.cleaned_data['submission_id'])
+                save_message_attachments(message, form.cleaned_data.get('attachments', []), stored_files)
                 queue_notifications(message)
                 audit_message(message)
+        except MessageUploadError:
+            form.add_error('attachments', UPLOAD_ERROR)
+            return render(request, 'projects/staff_compose.html', {'form': form, 'organization': organization, 'project': project})
         except IntegrityError:
             existing = StaffMessage.objects.filter(author=request.user, submission_id=form.cleaned_data['submission_id']).first()
             if not existing:
@@ -253,25 +258,29 @@ def compose(request):
 def conversation(request, thread_pk):
     require_staff(request.user)
     thread = get_object_or_404(staff_threads(request.user).select_related('organization', 'project'), pk=thread_pk)
-    form = ReplyForm(request.POST if request.method == 'POST' else None)
+    form = ReplyForm(request.POST if request.method == 'POST' else None, request.FILES or None)
     if request.method == 'POST' and form.is_valid():
-        with transaction.atomic():
-            thread = get_object_or_404(staff_threads(request.user).select_for_update(), pk=thread_pk)
-            message, created = StaffMessage.objects.get_or_create(
-                author=request.user, submission_id=form.cleaned_data['submission_id'],
-                defaults={'thread': thread, 'body': form.cleaned_data['body'], 'body_html': form.cleaned_data['body_html']})
-            if message.thread_id != thread.pk:
-                form.add_error(None, 'This reply was already submitted in another conversation. Reload and try again.')
-            elif created:
-                StaffThread.objects.filter(pk=thread.pk).update(updated_at=message.created_at)
-                queue_notifications(message)
-                audit_message(message)
+        try:
+            with message_upload_transaction() as stored_files:
+                thread = get_object_or_404(staff_threads(request.user).select_for_update(), pk=thread_pk)
+                message, created = StaffMessage.objects.get_or_create(
+                    author=request.user, submission_id=form.cleaned_data['submission_id'],
+                    defaults={'thread': thread, 'body': form.cleaned_data['body'], 'body_html': form.cleaned_data['body_html']})
+                if message.thread_id != thread.pk:
+                    form.add_error(None, 'This reply was already submitted in another conversation. Reload and try again.')
+                elif created:
+                    StaffThread.objects.filter(pk=thread.pk).update(updated_at=message.created_at)
+                    save_message_attachments(message, form.cleaned_data.get('attachments', []), stored_files)
+                    queue_notifications(message)
+                    audit_message(message)
+        except MessageUploadError:
+            form.add_error('attachments', UPLOAD_ERROR)
         if not form.errors:
             mark_message_sent(request, form.cleaned_data['submission_id'])
             messages.success(request, 'Reply sent. Email alerts are queued.')
             return redirect('projects:staff_message_thread', thread_pk=thread.pk)
     read_before = timezone.now()
-    page = Paginator(thread.messages.select_related('author').prefetch_related('receipts__recipient').order_by('-created_at', '-pk'), 50).get_page(request.GET.get('page'))
+    page = Paginator(thread.messages.select_related('author').prefetch_related('receipts__recipient', 'attachments').order_by('-created_at', '-pk'), 50).get_page(request.GET.get('page'))
     if request.method == 'GET' and page.number == 1:
         # Do not mark a reply that arrives while this page is being read.
         thread.notifications.filter(user=request.user, read_at__isnull=True, created_at__lte=read_before).update(read_at=read_before)

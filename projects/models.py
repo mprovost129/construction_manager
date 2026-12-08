@@ -3069,3 +3069,32 @@ class SelectionClientNote(models.Model):
 
     class Meta:
         ordering = ('-created_at', '-pk')
+
+
+def message_attachment_upload_path(instance, filename):
+    return f'message_attachments/{uuid.uuid4().hex}{Path(filename).suffix.lower()}'
+
+
+class MessageAttachment(models.Model):
+    project_message = models.ForeignKey(ConversationMessage, null=True, blank=True,
+        on_delete=models.CASCADE, related_name='attachments')
+    staff_message = models.ForeignKey(StaffMessage, null=True, blank=True,
+        on_delete=models.CASCADE, related_name='attachments')
+    file = models.FileField(storage=private_document_storage, upload_to=message_attachment_upload_path)
+    original_filename = models.CharField(max_length=255)
+    size = models.PositiveBigIntegerField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('pk',)
+        constraints = [models.CheckConstraint(
+            condition=(models.Q(project_message__isnull=False, staff_message__isnull=True)
+                       | models.Q(project_message__isnull=True, staff_message__isnull=False)),
+            name='message_attachment_one_parent')]
+
+    def get_absolute_url(self):
+        from django.urls import reverse
+        if self.project_message_id:
+            return reverse('projects:message_attachment',
+                args=[self.project_message.thread.project_id, self.pk])
+        return reverse('projects:staff_message_attachment', args=[self.pk])

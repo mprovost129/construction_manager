@@ -99,18 +99,24 @@ def rendered_message(message):
 
 
 def message_email(message, *, heading, url, audience):
+    from .message_attachments import attachment_summary
     return format_html(
-        '<div><p>{}</p><div>{}</div><p><a href="{}">Open the conversation to respond</a></p><p>{}</p></div>',
+        '<div><p>{}</p><div>{}</div><p>{}</p><p><a href="{}">Open the conversation to respond</a></p><p>{}</p></div>',
         heading,
         rendered_message(message),
+        attachment_summary(message),
         url,
         audience,
     )
 
 
+from .message_attachments import MessageAttachmentField
+
+
 class MessageFormMixin:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.fields["attachments"] = MessageAttachmentField()
         self.fields["body"].required = False
         self.fields["body"].max_length = 10000
         self.fields["body_html"] = forms.CharField(
@@ -131,7 +137,11 @@ class MessageFormMixin:
                 data.get("body", ""), data.get("body_html", "")
             )
         except ValidationError as error:
-            self.add_error("body", error)
+            if (data.get('attachments') and not data.get('body', '').strip()
+                    and error.messages == ['Message cannot be blank.']):
+                data['body'], data['body_html'] = 'Sent attachments.', ''
+            else:
+                self.add_error("body", error)
         data["submission_id"] = data.get("submission_id") or uuid.uuid4()
         return data
 

@@ -2,13 +2,13 @@
 from django.contrib.auth import get_user_model
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
-from django.db import transaction
 from django.db.models import F, Q
 from django.shortcuts import get_object_or_404
 from django.urls import reverse
 from django.utils import timezone
 
 from .forms import ConversationReplyForm
+from .message_attachments import message_upload_transaction, save_message_attachments
 from .message_receipts import prepare_messages, record_project_delivery
 from .models import (
     ActivityEvent,
@@ -40,7 +40,7 @@ def conversation_context(request, selection, form=None):
     page = None
     thread_messages = []
     if thread:
-        paginator = Paginator(thread.messages.select_related('author').prefetch_related('receipts__recipient'), 40)
+        paginator = Paginator(thread.messages.select_related('author').prefetch_related('receipts__recipient', 'attachments'), 40)
         page = paginator.get_page(request.GET.get('message_page', paginator.num_pages))
         thread_messages = prepare_messages(page.object_list, request)
     return {
@@ -57,8 +57,12 @@ def conversation_context(request, selection, form=None):
     }
 
 
-@transaction.atomic
 def save_selection_message(request, selection, form):
+    with message_upload_transaction() as stored_files:
+        return _save_selection_message(request, selection, form, stored_files)
+
+
+def _save_selection_message(request, selection, form, stored_files):
     if getattr(request, 'client_preview_active', False):
         raise PermissionDenied('Client preview is read-only.')
     # Match generic message lock order. The selection lock serializes first messages.
@@ -86,6 +90,7 @@ def save_selection_message(request, selection, form):
     message.author = request.user
     message.full_clean()
     message.save()
+    save_message_attachments(message, form.cleaned_data.get('attachments', []), stored_files)
     record_project_delivery(message)
     ConversationThread.objects.filter(pk=thread.pk).update(updated_at=timezone.now())
     record_activity(

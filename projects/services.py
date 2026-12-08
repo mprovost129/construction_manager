@@ -271,16 +271,17 @@ def send_message_notifications(request, message, *, new_thread=False):
         return 0
     thread_path = conversation_url(thread)
     from .message_content import rendered_message
+    from .message_attachments import attachment_summary
     action = 'New conversation' if new_thread else 'New reply'
     return deliver_project_notification(
         request=request,
         project=thread.project,
         event_type=NotificationPreference.Event.MESSAGES,
         title=f'{action} - {thread.project.name}: {thread.subject}',
-        html_message=format_html('<p>{} posted in {} for {}.</p><div>{}</div><p>Shared with the client and assigned project team.</p>', message.author.email, thread.subject, thread.project.name, rendered_message(message)),
+        html_message=format_html('<p>{} posted in {} for {}.</p><div>{}</div><p>{}</p><p>Shared with the client and assigned project team.</p>', message.author.email, thread.subject, thread.project.name, rendered_message(message), attachment_summary(message)),
         message=(
             f'{message.author.email} posted in "{thread.subject}" for '
-            f'{thread.project.name}.\n\n{message.body}'
+            f'{thread.project.name}.\n\n{message.body}{attachment_summary(message)}'
         ),
         url_path=thread_path,
         recipient_list=recipients,

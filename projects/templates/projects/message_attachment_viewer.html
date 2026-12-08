@@ -1,0 +1,7 @@
+{% extends 'base.html' %}{% load static %}
+{% block title %}{{ attachment.original_filename }} | Message attachment{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{% static 'css/document-viewer.css' %}">{% endblock %}
+{% block content %}
+<section class="page-heading"><div><p class="eyebrow">Message attachment</p><h1>{{ attachment.original_filename }}</h1></div><div class="button-row"><a class="btn btn-outline-secondary" href="{{ back_url }}">Back to conversation</a><a class="btn btn-primary" href="?download=1">Download</a></div></section>
+{% if preview_type %}<div class="document-viewer__image"><img src="?inline=1" alt="{{ attachment.original_filename }}"></div>{% else %}<section class="empty-state"><h2>Preview unavailable</h2><p>Download this file to open it in its application.</p></section>{% endif %}
+{% endblock %}

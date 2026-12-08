@@ -684,6 +684,9 @@ class ProjectMessageListView(LoginRequiredMixin, TemplateView):
         return context
 
 
+from .message_attachments import MessageUploadError, UPLOAD_ERROR, message_upload_transaction, save_message_attachments
+
+
 class ProjectMessageCreateView(LoginRequiredMixin, FormView):
     form_class = ConversationThreadForm
     template_name = 'projects/message_form.html'
@@ -706,40 +709,45 @@ class ProjectMessageCreateView(LoginRequiredMixin, FormView):
         return initial
 
     def form_valid(self, form):
-        with transaction.atomic():
-            get_user_model().objects.select_for_update().get(pk=self.request.user.pk)
-            existing = ConversationMessage.objects.filter(author=self.request.user, submission_id=form.cleaned_data['submission_id']).select_related('thread').first()
-            if existing:
-                if existing.thread.project_id != self.project.pk:
-                    raise PermissionDenied('This message was already sent in another project.')
-                mark_message_sent(self.request, form.cleaned_data['submission_id'])
-                return redirect('projects:message_thread', pk=self.project.pk, thread_pk=existing.thread_id)
-            thread = ConversationThread.objects.create(
-                project=self.project,
-                subject=form.cleaned_data['subject'].strip(),
-                created_by=self.request.user,
-            )
-            message = ConversationMessage(
-                thread=thread,
-                author=self.request.user,
-                body=form.cleaned_data['body'],
-                body_html=form.cleaned_data['body_html'],
-                submission_id=form.cleaned_data['submission_id'],
-            )
-            message.full_clean()
-            message.save()
-            record_project_delivery(message)
-            record_activity(
-                organization=self.project.organization,
-                project=self.project,
-                actor=self.request.user,
-                event_type=ActivityEvent.Type.MESSAGE_THREAD_CREATED,
-                summary=(
-                    f'{self.request.user.email} started the conversation '
-                    f'"{thread.subject}".'
-                ),
-                metadata={'thread_id': thread.pk, 'subject': thread.subject},
-            )
+        try:
+            with message_upload_transaction() as stored_files:
+                get_user_model().objects.select_for_update().get(pk=self.request.user.pk)
+                existing = ConversationMessage.objects.filter(author=self.request.user, submission_id=form.cleaned_data['submission_id']).select_related('thread').first()
+                if existing:
+                    if existing.thread.project_id != self.project.pk:
+                        raise PermissionDenied('This message was already sent in another project.')
+                    mark_message_sent(self.request, form.cleaned_data['submission_id'])
+                    return redirect('projects:message_thread', pk=self.project.pk, thread_pk=existing.thread_id)
+                thread = ConversationThread.objects.create(
+                    project=self.project,
+                    subject=form.cleaned_data['subject'].strip(),
+                    created_by=self.request.user,
+                )
+                message = ConversationMessage(
+                    thread=thread,
+                    author=self.request.user,
+                    body=form.cleaned_data['body'],
+                    body_html=form.cleaned_data['body_html'],
+                    submission_id=form.cleaned_data['submission_id'],
+                )
+                message.full_clean()
+                message.save()
+                save_message_attachments(message, form.cleaned_data.get('attachments', []), stored_files)
+                record_project_delivery(message)
+                record_activity(
+                    organization=self.project.organization,
+                    project=self.project,
+                    actor=self.request.user,
+                    event_type=ActivityEvent.Type.MESSAGE_THREAD_CREATED,
+                    summary=(
+                        f'{self.request.user.email} started the conversation '
+                        f'"{thread.subject}".'
+                    ),
+                    metadata={'thread_id': thread.pk, 'subject': thread.subject},
+                )
+        except MessageUploadError:
+            form.add_error('attachments', UPLOAD_ERROR)
+            return self.form_invalid(form)
         delivery_result = send_message_notifications(
             self.request,
             message,
@@ -772,7 +780,7 @@ class ProjectMessageThreadView(LoginRequiredMixin, View):
             {
                 'project': project,
                 'thread': thread,
-                'thread_messages': prepare_messages(thread.messages.select_related('author').prefetch_related('receipts__recipient'), request),
+                'thread_messages': prepare_messages(thread.messages.select_related('author').prefetch_related('receipts__recipient', 'attachments'), request),
                 'form': form or ConversationReplyForm(),
                 'can_manage_project': can_manage_project(request.user, project),
                 'viewer_is_client': is_project_client(request.user, project),
@@ -794,38 +802,43 @@ class ProjectMessageThreadView(LoginRequiredMixin, View):
             return redirect(
                 'projects:message_thread', pk=project.pk, thread_pk=thread.pk
             )
-        form = ConversationReplyForm(request.POST)
+        form = ConversationReplyForm(request.POST, request.FILES)
         if not form.is_valid():
             return self.render_thread(request, project, thread, form=form)
-        with transaction.atomic():
-            get_user_model().objects.select_for_update().get(pk=request.user.pk)
-            thread = get_object_or_404(ConversationThread.objects.select_for_update(), pk=thread.pk, project=project)
-            if thread.status == ConversationThread.Status.CLOSED:
-                messages.error(request, 'This conversation was closed. Your reply was not sent.')
-                return self.render_thread(request, project, thread, form=form)
-            existing = ConversationMessage.objects.filter(author=request.user, submission_id=form.cleaned_data['submission_id']).first()
-            if existing:
-                if existing.thread_id != thread.pk:
-                    raise PermissionDenied('This message was already sent in another conversation.')
-                mark_message_sent(request, form.cleaned_data['submission_id'])
-                return redirect('projects:message_thread', pk=project.pk, thread_pk=thread.pk)
-            message = form.save(commit=False)
-            message.thread = thread
-            message.author = request.user
-            message.full_clean()
-            message.save()
-            record_project_delivery(message)
-            ConversationThread.objects.filter(pk=thread.pk).update(
-                updated_at=timezone.now()
-            )
-            record_activity(
-                organization=project.organization,
-                project=project,
-                actor=request.user,
-                event_type=ActivityEvent.Type.MESSAGE_SENT,
-                summary=f'{request.user.email} replied to "{thread.subject}".',
-                metadata={'thread_id': thread.pk, 'subject': thread.subject},
-            )
+        try:
+            with message_upload_transaction() as stored_files:
+                get_user_model().objects.select_for_update().get(pk=request.user.pk)
+                thread = get_object_or_404(ConversationThread.objects.select_for_update(), pk=thread.pk, project=project)
+                if thread.status == ConversationThread.Status.CLOSED:
+                    messages.error(request, 'This conversation was closed. Your reply was not sent.')
+                    return self.render_thread(request, project, thread, form=form)
+                existing = ConversationMessage.objects.filter(author=request.user, submission_id=form.cleaned_data['submission_id']).first()
+                if existing:
+                    if existing.thread_id != thread.pk:
+                        raise PermissionDenied('This message was already sent in another conversation.')
+                    mark_message_sent(request, form.cleaned_data['submission_id'])
+                    return redirect('projects:message_thread', pk=project.pk, thread_pk=thread.pk)
+                message = form.save(commit=False)
+                message.thread = thread
+                message.author = request.user
+                message.full_clean()
+                message.save()
+                save_message_attachments(message, form.cleaned_data.get('attachments', []), stored_files)
+                record_project_delivery(message)
+                ConversationThread.objects.filter(pk=thread.pk).update(
+                    updated_at=timezone.now()
+                )
+                record_activity(
+                    organization=project.organization,
+                    project=project,
+                    actor=request.user,
+                    event_type=ActivityEvent.Type.MESSAGE_SENT,
+                    summary=f'{request.user.email} replied to "{thread.subject}".',
+                    metadata={'thread_id': thread.pk, 'subject': thread.subject},
+                )
+        except MessageUploadError:
+            form.add_error('attachments', UPLOAD_ERROR)
+            return self.render_thread(request, project, thread, form=form)
         delivery_result = send_message_notifications(request, message)
         warn_if_notification_failed(request, delivery_result)
         mark_message_sent(request, form.cleaned_data['submission_id'])
@@ -3433,10 +3446,14 @@ class SelectionMessageSendView(FinishSelectionDetailView):
     http_method_names = ('post',)
 
     def post(self, request, *args, **kwargs):
-        form = ConversationReplyForm(request.POST, auto_id='selection_message_%s')
+        form = ConversationReplyForm(request.POST, request.FILES, auto_id='selection_message_%s')
         if not form.is_valid():
             return self.render_to_response(self.get_context_data(selection_message_form=form), status=400)
-        message, created = save_selection_message(request, self.selection, form)
+        try:
+            message, created = save_selection_message(request, self.selection, form)
+        except MessageUploadError:
+            form.add_error('attachments', UPLOAD_ERROR)
+            return self.render_to_response(self.get_context_data(selection_message_form=form), status=400)
         if created:
             warn_if_notification_failed(request, send_message_notifications(request, message))
         mark_message_sent(request, form.cleaned_data['submission_id'])
