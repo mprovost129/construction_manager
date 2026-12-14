@@ -381,28 +381,10 @@ def send_client_upload_notification(request, version):
 
 
 def send_document_available_notification(request, version):
-    document = version.document
-    if not document.client_visible:
+    from .document_alerts import send_document_batch_notification
+    if not version.document.client_visible:
         return 0
-    recipients = document_client_recipients(document.project)
-    if not recipients:
-        return 0
-    document_path = reverse(
-        'projects:document_detail', args=(document.project_id, document.pk)
-    )
-    action = 'Review requested' if document.requires_client_approval else 'New document'
-    return deliver_project_notification(
-        request=request,
-        project=document.project,
-        event_type=NotificationPreference.Event.DOCUMENTS,
-        title=f'{action} - {document.project.name}: {document.title}',
-        message=(
-            f'{document.title} version {version.version_number} is available for '
-            f'{document.project.name}.'
-        ),
-        url_path=document_path,
-        recipient_list=recipients,
-    )
+    return send_document_batch_notification(request, [version], 'auto')
 
 
 def send_document_decision_notification(request, decision):
@@ -452,7 +434,7 @@ def send_document_signature_request_notification(request, signature_request):
     )
     if signature_request.message:
         message += f'{signature_request.message}\n\n'
-    return deliver_project_notification(
+    client_result = deliver_project_notification(
         request=request,
         project=document.project,
         event_type=NotificationPreference.Event.DOCUMENTS,
@@ -465,6 +447,21 @@ def send_document_signature_request_notification(request, signature_request):
         url_path=review_path,
         recipient_list=[signature_request.signer.email],
     )
+    from .publication_notifications import notify_publication_managers
+    manager_result = notify_publication_managers(
+        request=request, project=document.project,
+        event_type=NotificationPreference.Event.DOCUMENTS,
+        title=f'Document sent for client signature - {document.project.name}: {document.title}',
+        message=(
+            f'A client signature was requested for {document.title} version '
+            f'{signature_request.version.version_number}.\n\n'
+            + (f'Message to client:\n{signature_request.message}\n\n' if signature_request.message else '')
+            + due_line
+        ),
+        url_path=reverse('projects:document_detail', args=(document.project_id, document.pk)),
+        client_recipients=[signature_request.signer.email],
+    )
+    return None if client_result is None or manager_result is None else client_result + manager_result
 
 
 def send_document_signature_result_notification(request, signature_request):
@@ -668,8 +665,6 @@ def format_allowance_variance(option):
 
 def send_selection_review_notification(request, selection, *, message_to_client="", selection_note=None):
     recipients = document_client_recipients(selection.project)
-    if not recipients:
-        return 0
     detail_path = reverse(
         'projects:selection_detail',
         args=(selection.project_id, selection.pk),
@@ -679,7 +674,7 @@ def send_selection_review_notification(request, selection, *, message_to_client=
         if selection.due_date
         else ''
     )
-    return deliver_project_notification(
+    client_result = deliver_project_notification(
         request=request,
         project=selection.project,
         event_type=NotificationPreference.Event.SELECTIONS,
@@ -698,6 +693,21 @@ def send_selection_review_notification(request, selection, *, message_to_client=
         selection_note=selection_note,
         recipient_list=recipients,
     )
+
+    from .publication_notifications import notify_publication_managers
+    manager_result = notify_publication_managers(
+        request=request, project=selection.project,
+        event_type=NotificationPreference.Event.SELECTIONS,
+        title=f'Selection sent to client - {selection.project.name}: {selection.display_number}',
+        message=(
+            f'{selection.display_number} - {selection.title} was published to the client portal '
+            f'for {selection.project.name}.\n\n{selection.allowance_description}\n{due_copy}'
+            + (f'\nMessage to client:\n{message_to_client}\n' if message_to_client else '')
+        ),
+        url_path=detail_path + ('#selection-notes' if selection_note else ''),
+        client_recipients=recipients, selection_note=selection_note,
+    )
+    return None if client_result is None or manager_result is None else client_result + manager_result
 
 
 def send_selection_chosen_notification(request, selection):

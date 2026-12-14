@@ -7,7 +7,7 @@
 <h2>{{ selection.title }}</h2>
 <p>Make this selection and its choices available to the client.</p>
 <div class="alert alert-info"><strong>Client-visible message</strong><br>
-Sent to: {% for recipient in recipients %}{{ recipient }}{% if not forloop.last %}, {% endif %}{% empty %}No active client assigned{% endfor %}. Their notification preferences apply.</div>
+Sent to: {% for recipient in recipients %}{{ recipient }}{% if not forloop.last %}, {% endif %}{% empty %}No active client assigned{% endfor %}. Their notification preferences apply.<br>Other assigned project managers also receive an email and in-app alert, according to their notification settings.</div>
 <form method="post" class="stacked-form">
 {% csrf_token %}
 {{ form.non_field_errors }}

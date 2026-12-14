@@ -286,8 +286,9 @@ class ProjectDocumentTests(TestCase):
                 str(self.private_media_directory.resolve())
             )
         )
-        self.assertEqual(len(mail.outbox), 1)
-        self.assertEqual(mail.outbox[0].to, ['client@example.com'])
+        self.assertEqual(len(mail.outbox), 2)
+        self.assertEqual({address for message in mail.outbox for address in message.to},
+                         {self.client_user.email, self.staff_user.email})
         self.assertTrue(
             ActivityEvent.objects.filter(
                 project=self.project,
@@ -1147,3 +1148,4 @@ class ProjectDocumentTests(TestCase):
         self.assertContains(response, 'No documents were added')
         self.assertFalse(DocumentGroup.objects.exists())
         self.assertFalse(ProjectDocument.objects.exists())
+

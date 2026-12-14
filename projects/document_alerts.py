@@ -7,8 +7,8 @@ from .models import NotificationPreference, OrganizationMembership, ProjectMembe
 from .services import deliver_project_notification
 
 ALERT_CHOICES = (
-    ('auto', 'Automatic — clients for shared files, assigned staff for internal files'),
-    ('clients', 'Clients only'),
+    ('auto', 'Automatic — clients and project managers for shared files, assigned staff for internal files'),
+    ('clients', 'Clients and assigned project managers'),
     ('staff', 'Assigned staff only'),
     ('everyone', 'Everyone on this project — clients and assigned staff'),
     ('none', 'No alerts'),
@@ -41,18 +41,30 @@ def send_document_batch_notification(request, versions, audience='auto'):
         organization_memberships__project_access__receives_notifications=True,
         is_active=True,
     )
+    manager_ids = set(project.internal_access.filter(
+        is_active=True, is_project_manager=True, receives_notifications=True,
+        membership__is_active=True,
+        membership__role__in=OrganizationMembership.INTERNAL_ROLES,
+        membership__organization=project.organization,
+        membership__user__is_active=True,
+    ).values_list('membership__user_id', flat=True))
     recipients = {}
     if audience in ('auto', 'clients', 'everyone'):
         recipients.update({u.pk: (u, True) for u in clients.distinct()})
     if audience in ('auto', 'staff', 'everyone'):
         recipients.update({u.pk: (u, can_approve_for_project(u, project)) for u in staff.distinct()})
+    elif audience == 'clients':
+        recipients.update({u.pk: (u, can_approve_for_project(u, project))
+                           for u in staff.filter(pk__in=manager_ids).distinct()})
     results = []
     for user_id, (user, client_view) in recipients.items():
         if user_id == actor_id or not can_use_project_documents(user, project):
             continue
         visible = [v for v in versions if not client_view or v.document.client_visible]
-        if audience == 'auto' and not client_view:
+        if audience == 'auto' and not client_view and user_id not in manager_ids:
             visible = [v for v in visible if not v.document.client_visible]
+        if audience == 'clients':
+            visible = [v for v in visible if v.document.client_visible]
         if not visible:
             continue
         group = visible[0].document.group
@@ -68,6 +80,12 @@ def send_document_batch_notification(request, versions, audience='auto'):
         review = any(v.document.requires_client_approval for v in visible)
         title = f'{"Document review requested" if review else "Documents uploaded"} — {project.name}: {label}'
         message = 'The following documents are available in ' + project.name + ':\n\n'
+        shared_with_client = (not client_view and user_id in manager_ids
+                              and audience in ('auto', 'clients', 'everyone')
+                              and all(v.document.client_visible for v in visible))
+        if shared_with_client:
+            title = f'Documents sent to client — {project.name}: {label}'
+            message = 'The following documents were shared in the client portal for ' + project.name + ':\n\n'
         message += '\n'.join(f'• {v.document.title} (version {v.version_number})' for v in visible)
         if review:
             message += '\n\nOpen each document to review its approval request.'
