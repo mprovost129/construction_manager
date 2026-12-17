@@ -145,6 +145,8 @@ def delete_project(request, pk):
         Project.objects.filter(organization__in=admin_organizations(request.user)),
         pk=pk,
     )
+    if not can_manage_project(request.user, project):
+        raise PermissionDenied
     form = ConfirmProjectForm(
         request.POST if request.method == "POST" else None, project=project
     )
@@ -253,7 +255,7 @@ def copy_setup(source, user, data):
         rows = (
             source.finish_selections.filter(pk__in=selected_ids)
             .select_related("package")
-            .prefetch_related("options__gallery_images")
+            .prefetch_related("options__gallery_images", "options__documents")
             .order_by("number", "pk")
         )
         for number, row in enumerate(rows, 1):

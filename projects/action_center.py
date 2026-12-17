@@ -168,6 +168,7 @@ def build_portfolio_action_center(user, projects):
             ).values_list('project_id', flat=True)
         )
 
+    internal_project_ids -= client_project_ids
     allowed_project_ids = internal_project_ids | client_project_ids
     if not allowed_project_ids:
         return _portfolio_result([])

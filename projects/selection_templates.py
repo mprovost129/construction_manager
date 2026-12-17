@@ -11,6 +11,7 @@ from .access import can_manage_project
 from .allowance_groups import copied_budget
 from .models import (
     ActivityEvent,
+    ChoiceDocument,
     ChoiceImage,
     Organization,
     Project,
@@ -92,10 +93,18 @@ def copy_options(source_options, destination, saved, *, include_files=True):
             if original:
                 with original.open('rb') as data:
                     copied = getattr(option, field)
-                    copied.save(Path(original.name).name, data, save=False)
+                    name = source.attachment_filename if field == 'attachment' else Path(original.name).name
+                    copied.save(name, data, save=False)
                     saved.append((copied.storage, copied.name))
         option.full_clean()
         option.save()
+        for original_doc in (source.documents.all() if include_files else ()):
+            parent = {'template_option': option} if isinstance(option, SelectionTemplateOption) else {'option': option}
+            document = ChoiceDocument(**parent)
+            with original_doc.file.open('rb') as data:
+                document.file.save(original_doc.filename, data, save=False)
+                saved.append((document.file.storage, document.file.name))
+            document.save()
         for original_photo in (source.gallery_images.all() if include_files else ()):
             parent = {'template_option': option} if isinstance(option, SelectionTemplateOption) else {'option': option}
             photo = ChoiceImage(**parent, caption=original_photo.caption, sort_order=original_photo.sort_order)
@@ -112,7 +121,7 @@ def save_project_template(project, user, name, description, selections):
         Project.objects.select_for_update().get(pk=project.pk)
         template = SelectionTemplate.objects.create(organization=project.organization, name=name,
                                                     description=description, created_by=user)
-        for index, selection in enumerate(selections.select_related('package').prefetch_related('options__gallery_images').order_by('package__title', 'title', 'pk')):
+        for index, selection in enumerate(selections.select_related('package').prefetch_related('options__gallery_images', 'options__documents').order_by('package__title', 'title', 'pk')):
             if selection.project_id != project.pk:
                 raise PermissionDenied
             row = SelectionTemplateRow.objects.create(template=template, sort_order=index,
@@ -135,7 +144,7 @@ def copy_template(source, user, name):
         source = SelectionTemplate.objects.select_for_update().get(pk=source.pk, deleted_at__isnull=True)
         template = SelectionTemplate.objects.create(organization=source.organization, name=name,
                                                     description=source.description, created_by=user)
-        for original in source.rows.prefetch_related('options__gallery_images'):
+        for original in source.rows.prefetch_related('options__gallery_images', 'options__documents'):
             row = SelectionTemplateRow.objects.create(template=template, category=original.category,
                 sort_order=original.sort_order, **{field: getattr(original, field) for field in ROW_FIELDS})
             copy_options(original.options.all(), row, saved)

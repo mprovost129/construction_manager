@@ -15,6 +15,22 @@
     <div class="button-row">{% if not has_designated_client %}<a class="btn btn-primary" href="{% url 'projects:invite_client' project.pk %}"><i class="bi bi-person-plus"></i> Invite primary client</a>{% endif %}<a class="btn btn-outline-secondary" href="{% url 'projects:invite_client' project.pk %}?access=signer"><i class="bi bi-pen"></i> Add authorized signer</a></div>
 </section>
 
+{% if not has_designated_client %}
+{% if staff_client_form %}
+<section class="admin-panel">
+    <h2>Assign staff as client</h2>
+    <p>Use an existing team login when the owner or an employee is the customer. They can choose selections, approve changes and sign documents for this job. Their company role stays the same.</p>
+    <form class="stacked-form" method="post" action="{% url 'projects:assign_staff_client' project.pk %}">
+        {% csrf_token %}
+        <div class="form-field">{{ staff_client_form.member.label_tag }}{{ staff_client_form.member }}</div>
+        <label>{{ staff_client_form.confirm }} {{ staff_client_form.confirm.label }}</label>
+        <div><button class="btn btn-primary" type="submit">Assign primary client</button></div>
+    </form>
+</section>
+{% else %}
+<p class="alert alert-info">Is a team member the customer? Ask a different company administrator to assign them as the primary client using their existing login.</p>
+{% endif %}
+{% endif %}
 {% if can_manage_project %}
 <section class="admin-panel">
     <div class="section-heading"><div><p class="eyebrow">Project team access</p><h2>Assigned company users</h2><p>Assigned project managers automatically manage project workflows and clients. Admins can also be assigned here as project managers without changing their company role. Check <strong>Assign as a project manager</strong> to include them in this project's PM notifications; their notification preferences still apply. The separate permission boxes are for other team members. A project manager who creates or copies a job is assigned automatically.</p></div></div>
@@ -60,9 +76,13 @@
                 <td>{% if membership.role == 'client' %}{{ membership.get_client_access_type_display }}{% else %}{{ membership.get_role_display }}{% endif %}</td>
                 <td><span class="status-pill {% if membership.is_active %}status-pill--active{% endif %}">{% if membership.is_active %}Active{% else %}Revoked{% endif %}</span></td>
                 <td class="text-end">
+                    {% if membership.user_id in staff_client_ids and not staff_client_form %}
+                    <span class="text-secondary">Admin approval required</span>
+                    {% else %}
                     <form method="post" action="{% url 'projects:project_member_access' project.pk membership.pk membership.is_active|yesno:'revoke,restore' %}" class="inline-form">
                         {% csrf_token %}<button class="btn btn-sm btn-outline-secondary" type="submit">{% if membership.is_active %}Revoke access{% else %}Restore access{% endif %}</button>
                     </form>
+                    {% endif %}
                 </td>
             </tr>
             {% endfor %}

@@ -69,8 +69,7 @@ class TemplateOptionForm(SelectionOptionForm):
         model = SelectionTemplateOption
         fields = tuple(f for f in SelectionOptionForm.Meta.fields if f != 'cost')
         widgets = {**SelectionOptionForm.Meta.widgets,
-                   'image': forms.FileInput(attrs={'accept': 'image/png,image/jpeg,image/webp'}),
-                   'attachment': forms.FileInput()}
+                   'image': forms.FileInput(attrs={'accept': 'image/png,image/jpeg,image/webp'})}
 
 
 class SelectionSaveForm(TemplateForm):
@@ -202,7 +201,7 @@ def detail(request, slug, template_pk):
         messages.error(request, 'This template changed in another window. Reload it before saving; your changes were not applied.')
     return render(request, 'projects/selection_template_detail.html',
         {'template': template, 'formset': formset, 'version': request.POST.get('version') if conflict else template.updated_at.isoformat(),
-         'rows': template.rows.filter(pk__in=visible_ids).prefetch_related('options__gallery_images'), 'conflict': conflict, 'page': page})
+         'rows': template.rows.filter(pk__in=visible_ids).prefetch_related('options__gallery_images', 'options__documents'), 'conflict': conflict, 'page': page})
 
 
 @login_required
@@ -310,9 +309,12 @@ def option_delete(request, slug, template_pk, row_pk, option_pk):
 def media(request, slug, template_pk, row_pk, option_pk, kind):
     template = template_for(request.user, slug, template_pk)
     option = get_object_or_404(SelectionTemplateOption, row__template=template, row_id=row_pk, pk=option_pk)
-    if kind not in ('image', 'attachment'):
+    if kind.startswith('document-') and kind[9:].isdigit() and len(kind) <= 27:
+        file = get_object_or_404(option.documents, pk=int(kind[9:])).file
+    elif kind in ('image', 'attachment'):
+        file = getattr(option, kind)
+    else:
         raise Http404
-    file = getattr(option, kind)
     if not file:
         raise Http404
     if kind == 'image':

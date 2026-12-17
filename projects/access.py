@@ -80,6 +80,8 @@ def can_manage_organization(user, organization):
 
 
 def can_manage_project(user, project):
+    if is_project_client(user, project):
+        return False
     if project.deleted_at or getattr(user, '_client_preview_project_id', None):
         return False
     if user.is_superuser:
@@ -112,6 +114,8 @@ def is_assigned_project_manager(user, project):
 
 
 def can_invite_clients(user, project):
+    if is_project_client(user, project):
+        return False
     if project.deleted_at:
         return False
     if user.is_superuser:
@@ -214,6 +218,8 @@ def can_view_project_budget(user, project):
     Defaults to administrators, management and accountants. Administrators can
     override this for an internal member; project assignment is still required.
     """
+    if is_project_client(user, project):
+        return False
     if not user.is_authenticated:
         return False
     if user.is_superuser:
@@ -227,6 +233,8 @@ def can_view_project_budget(user, project):
 
 
 def can_use_schedule(user, project):
+    if is_project_client(user, project):
+        return False
     if not user.is_authenticated:
         return False
     if user.is_superuser:
@@ -242,6 +250,8 @@ def can_use_schedule(user, project):
 
 
 def can_manage_schedule(user, project):
+    if is_project_client(user, project):
+        return False
     if is_assigned_project_manager(user, project):
         return True
     if not user.is_authenticated:

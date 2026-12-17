@@ -638,6 +638,45 @@ class FinishSelectionForm(forms.ModelForm):
 
 
 class SelectionOptionForm(ChoiceGalleryMixin, forms.ModelForm):
+    attachment = MultipleDocumentField(
+        required=False, label='Add documents', validators=[validate_document_file],
+        help_text='Select up to 10 files at once, 75 MB combined. New documents are added to this choice. Clients can open them when you publish.',
+    )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.original_attachment = self.instance.attachment
+        self.extra_uploads = []
+        self.current_documents = list(self.instance.documents.all()) if self.instance.pk else []
+        if self.original_attachment:
+            self.fields['remove_attachment'] = forms.BooleanField(
+                required=False, label=f'Remove {self.instance.attachment_filename}')
+        for document in self.current_documents:
+            self.fields[f'remove_document_{document.pk}'] = forms.BooleanField(
+                required=False, label=f'Remove {document.filename}')
+
+    def save_gallery(self, option):
+        from .models import ChoiceDocument, SelectionTemplateOption
+        super().save_gallery(option)
+        for document in self.current_documents:
+            if self.cleaned_data.get(f'remove_document_{document.pk}'):
+                option.documents.filter(pk=document.pk).delete()
+        for upload in self.extra_uploads:
+            parent = {'template_option': option} if isinstance(option, SelectionTemplateOption) else {'option': option}
+            document = ChoiceDocument(**parent)
+            document.file.save(upload.name, upload, save=False)
+            self.saved_gallery_files.append((document.file.storage, document.file.name))
+            document.save()
+
+    def clean(self):
+        data = super().clean()
+        if 'attachment' in data:
+            uploads = list(data['attachment'])
+            current = None if data.get('remove_attachment') else self.original_attachment
+            data['attachment'] = current or (uploads.pop(0) if uploads else False)
+            self.extra_uploads = uploads
+        return data
+
     class Meta:
         model = SelectionOption
         fields = (
@@ -669,7 +708,6 @@ class SelectionOptionForm(ChoiceGalleryMixin, forms.ModelForm):
             'product_url': "Link to the vendor's product page.",
             'lead_time': 'Free text, e.g. "6-8 weeks" or "In stock."',
             'image': 'Photo of this option shown to the client.',
-            'attachment': 'Optional spec sheet or other document.',
         }
         widgets = {
             'description': forms.Textarea(attrs={'rows': 4}),
@@ -677,7 +715,6 @@ class SelectionOptionForm(ChoiceGalleryMixin, forms.ModelForm):
             'price': forms.NumberInput(attrs={'step': '0.01'}),
             'cost': forms.NumberInput(attrs={'step': '0.01'}),
             'image': forms.FileInput(attrs={'accept': 'image/png,image/jpeg,image/webp'}),
-            'attachment': forms.FileInput(),
         }
 
     def clean_image(self):
@@ -686,11 +723,6 @@ class SelectionOptionForm(ChoiceGalleryMixin, forms.ModelForm):
             return validate_image_file(image)
         return image
 
-    def clean_attachment(self):
-        attachment = self.cleaned_data.get('attachment')
-        if attachment and hasattr(attachment, 'content_type'):
-            return validate_document_file(attachment)
-        return attachment
 
 
 class SelectionPublishForm(forms.Form):
@@ -987,6 +1019,7 @@ class ProjectInternalAccessForm(forms.ModelForm):
                 is_active=True,
                 role__in=OrganizationMembership.INTERNAL_ROLES,
             )
+            .exclude(user_id__in=project.project_memberships.filter(is_active=True, role='client').values('user_id'))
             .select_related('user')
             .order_by('user__email')
         )
@@ -1056,6 +1089,10 @@ class ClientInvitationForm(forms.ModelForm):
                 'A designated client invitation is already pending for this project.'
             )
         user = get_user_model().objects.filter(email__iexact=email).first()
+        if user and self.project.organization.memberships.filter(user=user, role__in=OrganizationMembership.INTERNAL_ROLES).exists():
+            raise forms.ValidationError(
+                'This email belongs to a team member. A different company admin can use Assign staff as client in People & access.'
+            )
         if user and self.project.project_memberships.filter(user=user).exists():
             raise forms.ValidationError('This customer already has access to the project.')
         pending_invitation = self.project.invitations.filter(

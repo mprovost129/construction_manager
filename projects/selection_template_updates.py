@@ -13,6 +13,7 @@ from .access import can_manage_project
 from .allowance_groups import pool_budget, copied_budget
 from .models import (
     ActivityEvent,
+    ChoiceDocument,
     ChoiceImage,
     FinishSelection,
     Project,
@@ -53,12 +54,15 @@ def row_state(selection):
     fields = {f: str(getattr(selection, f)) for f in ROW_FIELDS}
     fields.update(package_id=selection.package_id, template_row_key=str(selection.template_row_key) if selection.template_row_key else None)
     options = []
-    for option in selection.options.order_by('pk').prefetch_related('gallery_images'):
+    for option in selection.options.order_by('pk').prefetch_related('gallery_images', 'documents'):
         data = {f: getattr(option, f) for f in OPTION_FIELDS}
         data.update(id=option.pk, price=str(option.price), cost=str(option.cost),
                     image=option.image.name or '', attachment=option.attachment.name or '')
         data['gallery'] = [dict(id=p.pk, image=p.image.name, caption=p.caption, sort_order=p.sort_order)
                            for p in option.gallery_images.order_by('pk')]
+        documents = [doc.file.name for doc in option.documents.all()]
+        if documents:
+            data['documents'] = documents
         options.append(data)
     return dict(id=selection.pk, fields=fields, options=options, status=selection.status,
                 section_allowance=str(selection.package.allowance_amount) if selection.package_id else None,
@@ -102,7 +106,7 @@ def apply_template(template, project, user, rows, due_date=None, *, mode='add', 
             by_identity[row_identity(selection.title, selection.location, selection.package.title if selection.package_id else '')].append(selection)
         number = FinishSelection.all_objects.filter(project=project).aggregate(value=Max('number'))['value'] or 0
         touched = set()
-        for row in rows.prefetch_related('options__gallery_images'):
+        for row in rows.prefetch_related('options__gallery_images', 'options__documents'):
             if row.template_id != template.pk:
                 raise PermissionDenied
             matches = matching_rows(row, by_key, by_identity)
@@ -235,7 +239,7 @@ def undo_replacement(backup, user):
         storage = SelectionOption._meta.get_field('image').storage
         for state in backup.before:
             for data in state['options']:
-                paths = [data['image'], data['attachment'], *[p['image'] for p in data['gallery']]]
+                paths = [data['image'], data['attachment'], *data.get('documents', []), *[p['image'] for p in data['gallery']]]
                 if any(path and not storage.exists(path) for path in paths):
                     raise ValidationError('An original file is unavailable. No changes were made; contact an administrator.')
         for state in backup.before:
@@ -246,7 +250,9 @@ def undo_replacement(backup, user):
             selection.save()
             for data in state['options']:
                 option = SelectionOption.objects.create(selection=selection,
-                    **{k: v for k, v in data.items() if k not in ('id', 'gallery')})
+                    **{k: v for k, v in data.items() if k not in ('id', 'gallery', 'documents')})
+                for filename in data.get('documents', []):
+                    ChoiceDocument.objects.create(option=option, file=filename)
                 for photo in data['gallery']:
                     ChoiceImage.objects.create(option=option, **{k: v for k, v in photo.items() if k != 'id'})
         backup.restored_at = timezone.now()

@@ -2219,6 +2219,11 @@ class SelectionTemplateReplacement(models.Model):
 
 
 class SelectionTemplateOption(models.Model):
+    @property
+    def attachment_filename(self):
+        return choice_filename(self.attachment)
+
+
     row = models.ForeignKey(SelectionTemplateRow, on_delete=models.CASCADE, related_name='options')
     name = models.CharField(max_length=200)
     description = models.TextField(blank=True)
@@ -2583,6 +2588,11 @@ class FinishSelection(models.Model):
 
 
 class SelectionOption(models.Model):
+    @property
+    def attachment_filename(self):
+        return choice_filename(self.attachment)
+
+
     selection = models.ForeignKey(
         FinishSelection,
         on_delete=models.CASCADE,
@@ -2655,6 +2665,36 @@ class SelectionOption(models.Model):
 
 def choice_image_upload_path(instance, filename):
     return f'choice_gallery/{uuid.uuid4().hex}/{Path(filename).name}'
+
+
+def choice_filename(file):
+    import re
+    return re.sub(r'^(?:[0-9a-f]{32}_)+', '', Path(file.name).name) if file else ''
+
+
+def choice_document_path(instance, filename):
+    return f'choice_documents/{uuid.uuid4().hex}/{Path(filename).name}'
+
+
+class ChoiceDocument(models.Model):
+    option = models.ForeignKey(SelectionOption, null=True, blank=True, on_delete=models.CASCADE, related_name='documents')
+    template_option = models.ForeignKey(SelectionTemplateOption, null=True, blank=True, on_delete=models.CASCADE, related_name='documents')
+    file = models.FileField(storage=private_document_storage, upload_to=choice_document_path, max_length=400)
+
+    class Meta:
+        ordering = ('pk',)
+        constraints = [models.CheckConstraint(
+            condition=(models.Q(option__isnull=False, template_option__isnull=True) |
+                       models.Q(option__isnull=True, template_option__isnull=False)),
+            name='choice_document_one_parent')]
+
+    @property
+    def filename(self):
+        return Path(self.file.name).name
+
+    @property
+    def media_kind(self):
+        return f'document-{self.pk}'
 
 
 class ChoiceImage(models.Model):

@@ -31,6 +31,8 @@ def staff_for(project):
         Q(role=OrganizationMembership.Role.ADMIN)
         | Q(project_access__project=project, project_access__is_active=True)
     )
+    memberships = memberships.exclude(user_id__in=project.project_memberships.filter(
+        role='client', is_active=True).values('user_id'))
     return get_user_model().objects.filter(is_active=True, pk__in=memberships.values('user_id'))
 
 

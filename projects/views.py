@@ -258,6 +258,8 @@ def financials_project_or_404(user, pk):
         projects_for_user(user).select_related('organization'),
         pk=pk,
     )
+    if is_project_client(user, project):
+        raise PermissionDenied('Client access does not include company financials.')
     membership = organization_membership_for(user, project.organization)
     if not (user.is_superuser or (
         membership and membership.is_internal and membership.can_view_project_financials
@@ -397,6 +399,8 @@ class ProjectDetailView(LoginRequiredMixin, DetailView):
             membership__is_active=True,
             is_active=True,
         ).select_related('membership').first()
+        if project_membership and project_membership.role == 'client':
+            organization_membership = None
         is_internal = bool(
             self.request.user.is_superuser
             or (organization_membership and organization_membership.is_internal)
@@ -3406,7 +3410,7 @@ class FinishSelectionDetailView(LoginRequiredMixin, TemplateView):
                 **note_context(self.request.user, self.selection),
                 **conversation_context(self.request, self.selection, kwargs.get('selection_message_form')),
                 'deadline_form': DeadlineForm(instance=self.selection),
-                'selection_options': self.selection.options.prefetch_related('gallery_images'),
+                'selection_options': self.selection.options.prefetch_related('gallery_images', 'documents'),
                 'reference_photos': self.selection.reference_photos.all() if can_manage else self.selection.reference_photos.filter(client_visible=True),
                 'can_manage_project': can_manage,
                 'can_choose': can_choose,
@@ -3995,34 +3999,41 @@ class SelectionOptionImageView(LoginRequiredMixin, View):
 
 
 class SelectionOptionAttachmentView(LoginRequiredMixin, View):
-    def get(self, request, pk, selection_pk, option_pk):
+    def get(self, request, pk, selection_pk, option_pk, document_pk=None):
         project = selections_project_or_404(request.user, pk)
         selection = visible_selection_or_404(request.user, project, selection_pk)
         option = get_object_or_404(SelectionOption, selection=selection, pk=option_pk)
-        if not option.attachment:
+        if document_pk is not None:
+            document = get_object_or_404(option.documents, pk=document_pk)
+            file, filename = document.file, document.filename
+        else:
+            file, filename = option.attachment, option.attachment_filename
+        if not file:
             raise Http404
-        filename = Path(option.attachment.name).name
         from .document_viewer import inline_document_response, preview_type
 
         if request.GET.get('inline') == '1' and request.GET.get('download') != '1':
-            return inline_document_response(option.attachment)
+            return inline_document_response(file, filename=filename)
         if request.GET.get('download') != '1':
-            kind = preview_type(option.attachment)
+            kind = preview_type(file)
             # Open PDFs as top-level documents. Embedded PDF viewers can remain
             # blank even when the same authenticated file opens correctly.
             if kind == 'application/pdf':
-                return inline_document_response(option.attachment)
+                return inline_document_response(file, filename=filename)
             return render(request, 'projects/selection_document_viewer.html', {
                 'project': project, 'selection': selection, 'option': option,
                 'filename': filename, 'preview_type': kind,
             })
         content_type, _ = mimetypes.guess_type(filename)
-        return FileResponse(
-            option.attachment.open('rb'),
+        response = FileResponse(
+            file.open('rb'),
             as_attachment=True,
             filename=filename,
             content_type=content_type or 'application/octet-stream',
         )
+        response['Cache-Control'] = 'private, no-store'
+        response['X-Content-Type-Options'] = 'nosniff'
+        return response
 
 
 class SelectionCustomRequestCreateView(LoginRequiredMixin, FormView):
@@ -4818,6 +4829,9 @@ class ProjectUpdateView(LoginRequiredMixin, FormView):
         return redirect('projects:detail', pk=project.pk)
 
 
+from .staff_clients import StaffClientForm, check_assignment, team as staff_client_team
+
+
 class ProjectPeopleView(LoginRequiredMixin, TemplateView):
     template_name = 'projects/project_people.html'
 
@@ -4835,6 +4849,9 @@ class ProjectPeopleView(LoginRequiredMixin, TemplateView):
                 'can_manage_project': can_manage_project(
                     self.request.user, self.project
                 ),
+                'staff_client_ids': set(staff_client_team(self.project).values_list('user_id', flat=True)),
+                'staff_client_form': StaffClientForm(project=self.project, actor=self.request.user)
+                if can_manage_organization(self.request.user, self.project.organization) else None,
                 'internal_access_entries': self.project.internal_access.filter(
                     membership__is_active=True,
                 ).select_related('membership__user'),
@@ -4894,6 +4911,10 @@ class ProjectInternalAccessUpdateView(LoginRequiredMixin, View):
             'assigned_by': request.user,
         }
         with transaction.atomic():
+            Project.objects.select_for_update().get(pk=project.pk)
+            if is_project_client(membership.user, project):
+                messages.error(request, 'Revoke primary client access before assigning an internal role on this project.')
+                return redirect('projects:people', pk=project.pk)
             access, created = ProjectInternalAccess.objects.update_or_create(
                 project=project,
                 membership=membership,
@@ -4993,6 +5014,11 @@ class ClientInviteView(LoginRequiredMixin, FormView):
 
     def form_valid(self, form):
         with transaction.atomic():
+            Project.objects.select_for_update().get(pk=self.project.pk)
+            if (form.cleaned_data['client_access_type'] == 'primary'
+                    and self.project.project_memberships.filter(role='client', client_access_type='primary', is_active=True).exists()):
+                form.add_error('email', 'This project already has a primary client.')
+                return self.form_invalid(form)
             if form.expired_invitation:
                 form.expired_invitation.revoked_at = timezone.now()
                 form.expired_invitation.save(update_fields=('revoked_at',))
@@ -5027,6 +5053,9 @@ class ProjectInvitationResendView(LoginRequiredMixin, View):
         old_invitation = get_object_or_404(
             ProjectInvitation, pk=invitation_pk, project=project
         )
+        if staff_client_team(project).filter(user__email__iexact=old_invitation.email).exists():
+            messages.error(request, 'Ask a company admin to assign this team member as the primary client.')
+            return redirect('projects:people', pk=pk)
         if old_invitation.accepted_at:
             messages.error(request, 'Accepted invitations cannot be resent.')
             return redirect('projects:people', pk=project.pk)
@@ -5110,11 +5139,20 @@ class ProjectMemberAccessView(LoginRequiredMixin, View):
         state = 'active' if active else 'revoked'
         verb = 'restored' if active else 'revoked'
         with transaction.atomic():
+            Project.objects.select_for_update().get(pk=project.pk)
             membership = get_object_or_404(
                 ProjectMembership.objects.select_for_update().select_related('user'),
                 pk=membership_pk,
                 project=project,
             )
+            employee = staff_client_team(project).filter(user=membership.user).first()
+            if employee and not can_manage_organization(request.user, project.organization):
+                raise PermissionDenied('Only an administrator can change a staff client assignment.')
+            if active and employee:
+                error = check_assignment(request.user, project, employee)
+                if error:
+                    messages.error(request, error)
+                    return redirect('projects:people', pk=project.pk)
             if membership.is_active == active:
                 messages.info(request, f'Project access is already {state}.')
                 return redirect('projects:people', pk=project.pk)
@@ -5222,7 +5260,9 @@ class ProjectNotificationSettingsView(LoginRequiredMixin, TemplateView):
             NotificationPreference.Event.SCHEDULE: can_use_schedule(user, project),
             NotificationPreference.Event.INVOICES: can_use_invoices(user, project),
             NotificationPreference.Event.PROJECT_ASSIGNMENTS: bool(
-                user.is_superuser or internal_organizations_for_user(user).filter(pk=project.organization_id).exists()
+                not is_project_client(user, project) and (
+                    user.is_superuser or internal_organizations_for_user(user).filter(pk=project.organization_id).exists()
+                )
             ),
         }
         return [(value, label) for value, label in NotificationPreference.Event.choices if allowed[value]]
@@ -5758,6 +5798,11 @@ class TeamMembershipUpdateView(LoginRequiredMixin, View):
                     'new_role': membership.role,
                 },
             )
+        if old_active and not membership.is_active:
+            ProjectMembership.objects.filter(
+                project__organization=organization, user=membership.user,
+                is_active=True, role='client',
+            ).update(is_active=False)
         if old_active != membership.is_active:
             status = 'restored' if membership.is_active else 'deactivated'
             record_activity(

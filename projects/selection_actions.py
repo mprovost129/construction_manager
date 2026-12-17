@@ -46,7 +46,7 @@ def copy_selection(request, pk, selection_pk):
             fields.update(title=form.cleaned_data['title'], description=reusable_description(source.description, source.title))
             selection = FinishSelection.objects.create(project=project, number=number + 1, created_by=request.user,
                 package=source.package, **fields)
-            copy_options(source.options.prefetch_related('gallery_images'), selection, saved)
+            copy_options(source.options.prefetch_related('gallery_images', 'documents'), selection, saved)
             record_activity(organization=project.organization, project=project, actor=request.user,
                 event_type=ActivityEvent.Type.SELECTION_CREATED, summary='Copied a selection as a new unreleased row.',
                 metadata={'selection_id': selection.pk, 'source_selection_id': source.pk})

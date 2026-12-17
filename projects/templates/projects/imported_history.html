@@ -7,8 +7,8 @@
 </section>
 {% if history_kind == 'selection' %}{% include 'projects/_selection_reference_photos.html' %}{% endif %}
 {% if history_kind == 'selection' %}
-{% for option in selection_options %}{% if option.attachment %}
-<section class="admin-panel"><h2>{{ option.name }}</h2><p>Supporting document retained with this Buildertrend decision.</p><a class="btn btn-outline-secondary" href="{% url 'projects:selection_option_attachment' project.pk record.pk option.pk %}" target="_blank" rel="noopener"><i class="bi bi-file-earmark-text" aria-hidden="true"></i> View document</a></section>
+{% for option in selection_options %}{% if option.attachment or option.documents.all %}
+<section class="admin-panel"><h2>{{ option.name }}</h2><p>Supporting document retained with this Buildertrend decision.</p><strong>View document</strong>{% include "projects/_choice_documents.html" with selection=record %}</section>
 {% endif %}{% endfor %}
 {% endif %}
 {% if can_manage_project %}<section class="admin-panel"><h2>Source record</h2><p>{{ record.import_source.source_file }}{% if record.import_source.source_page_start %}, pages {{ record.import_source.source_page_start }}–{{ record.import_source.source_page_end }}{% endif %}{% if record.import_source.source_row %}, row {{ record.import_source.source_row }}{% endif %}</p>

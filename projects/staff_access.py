@@ -7,7 +7,9 @@ from .models import InAppNotification, OrganizationMembership, StaffThread
 
 
 def staff_projects(user):
-    projects = projects_for_user(user).filter(organization__in=internal_organizations_for_user(user))
+    projects = projects_for_user(user).filter(organization__in=internal_organizations_for_user(user)).exclude(
+        pk__in=user.project_memberships.filter(role='client', is_active=True).values('project_id')
+    )
     if user.is_superuser:
         return projects
     admins = OrganizationMembership.objects.filter(user=user, is_active=True, role='admin').values('organization_id')
@@ -21,7 +23,9 @@ def staff_recipients(organization, project=None):
     memberships = OrganizationMembership.objects.filter(
         organization=organization, is_active=True, role__in=OrganizationMembership.INTERNAL_ROLES)
     if project:
-        memberships = memberships.filter(
+        memberships = memberships.exclude(
+            user_id__in=project.project_memberships.filter(role='client', is_active=True).values('user_id')
+        ).filter(
             Q(role=OrganizationMembership.Role.ADMIN)
             | Q(project_access__project=project, project_access__is_active=True))
     return get_user_model().objects.filter(is_active=True, pk__in=memberships.values('user_id')).order_by('first_name', 'last_name', 'email')
