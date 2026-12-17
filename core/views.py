@@ -163,8 +163,9 @@ class ProjectActivityAccessMixin(LoginRequiredMixin):
             raise PermissionDenied(
                 'Only assigned internal project users can view project activity.'
             )
+        from projects.staff_access import staff_projects
         self.projects = list(
-            projects_for_user(request.user).select_related('organization')
+            staff_projects(request.user).select_related('organization')
         )
         self.project_ids = {project.pk for project in self.projects}
         self.activity_search = request.GET.get('q', '').strip()[:100]

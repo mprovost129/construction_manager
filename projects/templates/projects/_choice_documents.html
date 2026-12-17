@@ -1,0 +1,10 @@
+{% if option.attachment or option.documents.all %}
+<div class="mt-2 text-break">
+    {% if option.attachment %}
+    <a class="d-block py-1" href="{% url 'projects:selection_option_attachment' project.pk selection.pk option.pk %}" target="_blank" rel="noopener"><i class="bi bi-file-earmark-text" aria-hidden="true"></i> {{ option.attachment_filename }}</a>
+    {% endif %}
+    {% for document in option.documents.all %}
+    <a class="d-block py-1" href="{% url 'projects:selection_choice_document' project.pk selection.pk option.pk document.pk %}" target="_blank" rel="noopener"><i class="bi bi-file-earmark-text" aria-hidden="true"></i> {{ document.filename }}</a>
+    {% endfor %}
+</div>
+{% endif %}

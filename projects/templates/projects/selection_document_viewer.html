@@ -1,0 +1,15 @@
+{% extends 'base.html' %}{% load static %}
+{% block title %}Document viewer | {{ selection.title }}{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{% static 'css/document-viewer.css' %}">{% endblock %}
+{% block content %}
+<nav class="breadcrumb-nav" aria-label="Breadcrumb"><a href="{% url 'projects:detail' project.pk %}">{{ project.name }}</a><i class="bi bi-chevron-right" aria-hidden="true"></i><a href="{% url 'projects:selection_detail' project.pk selection.pk %}">{{ selection.title }}</a><i class="bi bi-chevron-right" aria-hidden="true"></i><span>Document viewer</span></nav>
+<section class="page-heading"><div><p class="eyebrow">{{ selection.display_number }} · {{ option.name }}</p><h1>Document viewer</h1><p class="document-viewer__filename">{{ filename }}</p></div><div class="button-row"><a class="btn btn-outline-secondary" href="{% url 'projects:selection_detail' project.pk selection.pk %}">Back to selection</a>{% if preview_type %}<a class="btn btn-outline-secondary" href="?inline=1" target="_blank" rel="noopener">Open in new tab</a>{% endif %}<a class="btn btn-primary" href="?download=1"><i class="bi bi-download" aria-hidden="true"></i> Download</a></div></section>
+{% if preview_type == 'application/pdf' %}
+<p class="help-text">If the preview does not appear on your device, use Open in new tab or Download.</p>
+<iframe class="document-viewer__pdf" src="?inline=1#view=FitH" title="Preview of {{ filename }}"></iframe>
+{% elif preview_type %}
+<div class="document-viewer__image"><img src="?inline=1" alt="{{ option.name }} — {{ filename }}"></div>
+{% else %}
+<section class="empty-state"><i class="bi bi-file-earmark" aria-hidden="true"></i><h2>Preview unavailable</h2><p>This file cannot be displayed in the browser. Download it to open it with its application.</p><a class="btn btn-primary" href="?download=1">Download document</a></section>
+{% endif %}
+{% endblock %}

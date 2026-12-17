@@ -11,7 +11,7 @@
 
 <section class="page-heading">
     <div><p class="eyebrow">Project files</p><h1>Documents</h1><p class="text-secondary mb-0">Review current files and keep every version and client decision together.</p></div>
-    {% if can_manage_project %}<a class="btn btn-primary" href="{% url 'projects:document_create' project.pk %}"><i class="bi bi-upload"></i> Upload document</a>{% elif can_upload_files %}<a class="btn btn-primary" href="{% url 'projects:client_upload' project.pk %}"><i class="bi bi-upload"></i> Upload files or photos</a>{% endif %}
+    {% if can_manage_project %}<div class="d-flex flex-wrap gap-2"><a class="btn btn-outline-secondary" href="{% url 'projects:document_group_create' project.pk %}">Manage groups</a><a class="btn btn-primary" href="{% url 'projects:document_create' project.pk %}"><i class="bi bi-upload"></i> Upload documents</a></div>{% elif can_upload_files %}<a class="btn btn-primary" href="{% url 'projects:client_upload' project.pk %}"><i class="bi bi-upload"></i> Upload files or photos</a>{% endif %}
 </section>
 
 <section class="project-filter-bar" aria-label="Filter documents">
@@ -39,26 +39,23 @@
         <button class="btn btn-outline-secondary" type="submit">Filter</button>
         {% if has_document_filters %}<a class="btn btn-link" href="{% url 'projects:document_list' project.pk %}">Clear</a>{% endif %}
     </form>
-    <p>{{ page_obj.paginator.count }} document{{ page_obj.paginator.count|pluralize }}</p>
+    <p>{{ document_count }} document{{ document_count|pluralize }}</p>
 </section>
 
 {% if documents %}
 <section class="document-list" aria-label="Project documents">
-    {% for document in documents %}
-    <a class="document-row" href="{% url 'projects:document_detail' project.pk document.pk %}">
-        <div class="document-row__icon"><i class="bi bi-file-earmark-text" aria-hidden="true"></i></div>
-        <div class="document-row__body">
-            <h2>{{ document.title }}</h2>
-            <p>{{ document.get_category_display }}{% if document.current_version %} · Version {{ document.current_version.version_number }} · {{ document.current_version.original_filename }}{% endif %}</p>
-            {% if document.description %}<p class="document-row__description">{{ document.description|truncatechars:125 }}</p>{% endif %}
-        </div>
-        <div class="document-row__meta">
-            {% if can_manage_project %}<span>{% if document.client_visible %}Client visible{% else %}Internal only{% endif %}</span>{% endif %}
-            <span class="status-pill {{ document.approval_status_class }}">{{ document.approval_status }}</span>
-            {% if document.current_version %}<time datetime="{{ document.current_version.created_at|date:'c' }}">Updated {{ document.current_version.created_at|date:"M j, Y" }}</time>{% endif %}
-            <i class="bi bi-chevron-right" aria-hidden="true"></i>
-        </div>
-    </a>
+    {% for box in document_boxes %}
+        {% if box.group_id %}
+        <section class="document-group" aria-label="{{ box.name }}">
+            <header class="document-group__heading">
+                <div><h2><i class="bi bi-folder2-open" aria-hidden="true"></i> {{ box.name }}</h2><p>{{ box.documents|length }} document{{ box.documents|length|pluralize }}{% if has_document_filters %} matching these filters{% endif %}</p></div>
+                {% if can_manage_project %}<a class="btn btn-sm btn-outline-secondary" href="{% url 'projects:document_group_edit' project.pk box.group_id %}">Edit group</a>{% endif %}
+            </header>
+            {% for document in box.documents %}{% include 'projects/_document_row.html' %}{% endfor %}
+        </section>
+        {% else %}
+            {% for document in box.documents %}{% include 'projects/_document_row.html' %}{% endfor %}
+        {% endif %}
     {% endfor %}
 </section>
 {% else %}
@@ -71,7 +68,7 @@
     {% else %}
     <h2>No documents yet</h2>
     <p>{% if can_manage_project %}Upload the first file for this project.{% elif can_upload_files %}No files have been shared yet. You can upload a file or photo for the company.{% else %}The company has not shared any documents yet.{% endif %}</p>
-    {% if can_manage_project %}<a class="btn btn-primary" href="{% url 'projects:document_create' project.pk %}">Upload document</a>{% elif can_upload_files %}<a class="btn btn-primary" href="{% url 'projects:client_upload' project.pk %}">Upload files or photos</a>{% endif %}
+    {% if can_manage_project %}<a class="btn btn-primary" href="{% url 'projects:document_create' project.pk %}">Upload documents</a>{% elif can_upload_files %}<a class="btn btn-primary" href="{% url 'projects:client_upload' project.pk %}">Upload files or photos</a>{% endif %}
     {% endif %}
 </div>
 {% endif %}
